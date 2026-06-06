@@ -34,6 +34,28 @@ class ChatMessage {
   final ChatResponseStats? stats;
 }
 
+class ChatLogEntry {
+  const ChatLogEntry({
+    required this.id,
+    required this.createdAt,
+    required this.prompt,
+    required this.settings,
+    required this.response,
+    this.stats,
+    this.error,
+  });
+
+  final int id;
+  final DateTime createdAt;
+  final String prompt;
+  final ChatRequestSettings settings;
+  final String response;
+  final ChatResponseStats? stats;
+  final String? error;
+
+  bool get isError => error != null;
+}
+
 class PromptScreen extends StatefulWidget {
   const PromptScreen({super.key});
 
@@ -47,8 +69,14 @@ class _PromptScreenState extends State<PromptScreen> {
   final _scrollController = ScrollController();
 
   final List<ChatMessage> _responses = [];
+  final List<ChatLogEntry> _logs = [];
   bool _isLoading = false;
   int _nextMessageId = 1;
+  int _nextLogId = 1;
+  ChatRequestSettings _settings = const ChatRequestSettings(
+    temperature: 0.7,
+    maxTokens: 1000,
+  );
 
   @override
   void dispose() {
@@ -78,11 +106,61 @@ class _PromptScreenState extends State<PromptScreen> {
     });
   }
 
+  void _addLog({
+    required String prompt,
+    required ChatRequestSettings settings,
+    required String response,
+    ChatResponseStats? stats,
+    String? error,
+  }) {
+    setState(() {
+      _logs.insert(
+        0,
+        ChatLogEntry(
+          id: _nextLogId++,
+          createdAt: DateTime.now(),
+          prompt: prompt,
+          settings: settings,
+          response: response,
+          stats: stats,
+          error: error,
+        ),
+      );
+    });
+  }
+
+  Future<void> _openSettings() async {
+    final settings = await Navigator.of(context).push<ChatRequestSettings>(
+      MaterialPageRoute(
+        builder: (_) => SettingsScreen(initialSettings: _settings),
+      ),
+    );
+
+    if (settings == null || !mounted) {
+      return;
+    }
+
+    setState(() {
+      _settings = settings;
+    });
+  }
+
+  Future<void> _openLogs() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) =>
+            LogsScreen(logs: List<ChatLogEntry>.unmodifiable(_logs)),
+      ),
+    );
+  }
+
   Future<void> _sendPrompt() async {
     final prompt = _promptController.text.trim();
     if (prompt.isEmpty || _isLoading) {
       return;
     }
+
+    final requestSettings = _settings;
 
     FocusScope.of(context).unfocus();
     setState(() {
@@ -91,19 +169,35 @@ class _PromptScreenState extends State<PromptScreen> {
     _promptController.clear();
 
     try {
-      final response = await _chatService.sendPrompt(prompt);
+      final response = await _chatService.sendPrompt(
+        prompt,
+        settings: requestSettings,
+      );
       if (!mounted) {
         return;
       }
 
       _addResponse(response.text, stats: response.stats);
+      _addLog(
+        prompt: prompt,
+        settings: requestSettings,
+        response: response.text,
+        stats: response.stats,
+      );
       await _scrollToBottom();
     } catch (error) {
       if (!mounted) {
         return;
       }
 
-      _addResponse('Ошибка: $error');
+      final message = 'Ошибка: $error';
+      _addResponse(message);
+      _addLog(
+        prompt: prompt,
+        settings: requestSettings,
+        response: message,
+        error: error.toString(),
+      );
       await _scrollToBottom();
     } finally {
       if (mounted) {
@@ -136,7 +230,21 @@ class _PromptScreenState extends State<PromptScreen> {
     final theme = Theme.of(context);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('AI Manager')),
+      appBar: AppBar(
+        title: const Text('AI Manager'),
+        actions: [
+          IconButton(
+            onPressed: _openLogs,
+            tooltip: 'Логи',
+            icon: const Icon(Icons.history_outlined),
+          ),
+          IconButton(
+            onPressed: _openSettings,
+            tooltip: 'Настройки',
+            icon: const Icon(Icons.settings_outlined),
+          ),
+        ],
+      ),
       body: Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
@@ -144,6 +252,11 @@ class _PromptScreenState extends State<PromptScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text('Ответ ChatGPT', style: theme.textTheme.titleLarge),
+              const SizedBox(height: 8),
+              Text(
+                'Temperature: ${_settings.temperature.toStringAsFixed(1)}  |  Max tokens: ${_settings.maxTokens}  |  Логов: ${_logs.length}',
+                style: theme.textTheme.bodyMedium,
+              ),
               const SizedBox(height: 12),
               Expanded(
                 child: Container(
@@ -222,6 +335,279 @@ class _PromptScreenState extends State<PromptScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key, required this.initialSettings});
+
+  final ChatRequestSettings initialSettings;
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  late double _temperature;
+  late final TextEditingController _maxTokensController;
+
+  @override
+  void initState() {
+    super.initState();
+    _temperature = widget.initialSettings.temperature;
+    _maxTokensController = TextEditingController(
+      text: widget.initialSettings.maxTokens.toString(),
+    );
+  }
+
+  @override
+  void dispose() {
+    _maxTokensController.dispose();
+    super.dispose();
+  }
+
+  void _saveSettings() {
+    final maxTokens = int.tryParse(_maxTokensController.text.trim());
+    if (maxTokens == null || maxTokens <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Введите корректное ограничение токенов')),
+      );
+      return;
+    }
+
+    Navigator.of(
+      context,
+    ).pop(ChatRequestSettings(temperature: _temperature, maxTokens: maxTokens));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Настройки')),
+      body: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('Temperature', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 8),
+            Text(
+              _temperature.toStringAsFixed(1),
+              style: theme.textTheme.bodyMedium,
+            ),
+            Slider(
+              value: _temperature,
+              min: 0,
+              max: 2,
+              divisions: 20,
+              label: _temperature.toStringAsFixed(1),
+              onChanged: (value) {
+                setState(() {
+                  _temperature = value;
+                });
+              },
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _maxTokensController,
+              keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              decoration: const InputDecoration(
+                labelText: 'Ограничение токенов',
+                hintText: 'Например, 1000',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'Новые значения будут применяться ко всем следующим запросам.',
+              style: theme.textTheme.bodyMedium,
+            ),
+            const Spacer(),
+            Align(
+              alignment: Alignment.centerRight,
+              child: FilledButton.icon(
+                onPressed: _saveSettings,
+                icon: const Icon(Icons.save_outlined),
+                label: const Text('Сохранить'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class LogsScreen extends StatelessWidget {
+  const LogsScreen({super.key, required this.logs});
+
+  final List<ChatLogEntry> logs;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Логи запросов')),
+      body: Padding(
+        padding: const EdgeInsets.all(24),
+        child: logs.isEmpty
+            ? Center(
+                child: Text(
+                  'Логи пока пустые.',
+                  style: theme.textTheme.bodyLarge,
+                ),
+              )
+            : ListView.separated(
+                itemCount: logs.length,
+                separatorBuilder: (_, _) => const SizedBox(height: 12),
+                itemBuilder: (context, index) {
+                  final log = logs[index];
+                  return _LogEntryCard(log: log);
+                },
+              ),
+      ),
+    );
+  }
+}
+
+class _LogEntryCard extends StatelessWidget {
+  const _LogEntryCard({required this.log});
+
+  final ChatLogEntry log;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final statusColor = log.isError
+        ? theme.colorScheme.errorContainer
+        : theme.colorScheme.primaryContainer;
+    final statusTextColor = log.isError
+        ? theme.colorScheme.onErrorContainer
+        : theme.colorScheme.onPrimaryContainer;
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: theme.colorScheme.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: statusColor,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  log.isError ? 'Ошибка' : 'Успех',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: statusTextColor,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const Spacer(),
+              Text(
+                _formatDateTime(log.createdAt),
+                style: theme.textTheme.bodySmall,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          _LogSection(title: 'Промт', content: log.prompt),
+          const SizedBox(height: 12),
+          _LogSection(
+            title: 'Параметры',
+            content:
+                'Temperature: ${log.settings.temperature.toStringAsFixed(1)}\nMax tokens: ${log.settings.maxTokens}',
+          ),
+          const SizedBox(height: 12),
+          _LogSection(
+            title: log.isError ? 'Ошибка ответа' : 'Ответ',
+            content: log.response,
+          ),
+          if (log.stats != null) ...[
+            const SizedBox(height: 12),
+            _LogSection(title: 'Статистика', content: _formatStats(log.stats!)),
+          ],
+        ],
+      ),
+    );
+  }
+
+  String _formatStats(ChatResponseStats stats) {
+    final parts = <String>['Время: ${_formatDuration(stats.elapsed)}'];
+
+    if (stats.promptTokens != null) {
+      parts.add('Prompt tokens: ${stats.promptTokens}');
+    }
+    if (stats.completionTokens != null) {
+      parts.add('Completion tokens: ${stats.completionTokens}');
+    }
+    if (stats.totalTokens != null) {
+      parts.add('Total tokens: ${stats.totalTokens}');
+    }
+
+    return parts.join('\n');
+  }
+
+  String _formatDuration(Duration duration) {
+    final milliseconds = duration.inMilliseconds;
+    if (milliseconds < 1000) {
+      return '$milliseconds мс';
+    }
+
+    return '${(milliseconds / 1000).toStringAsFixed(2)} с';
+  }
+
+  String _formatDateTime(DateTime value) {
+    final day = value.day.toString().padLeft(2, '0');
+    final month = value.month.toString().padLeft(2, '0');
+    final year = value.year.toString();
+    final hour = value.hour.toString().padLeft(2, '0');
+    final minute = value.minute.toString().padLeft(2, '0');
+    final second = value.second.toString().padLeft(2, '0');
+    return '$day.$month.$year $hour:$minute:$second';
+  }
+}
+
+class _LogSection extends StatelessWidget {
+  const _LogSection({required this.title, required this.content});
+
+  final String title;
+  final String content;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(title, style: theme.textTheme.titleSmall),
+        const SizedBox(height: 6),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: SelectableText(content, style: theme.textTheme.bodyMedium),
+        ),
+      ],
     );
   }
 }

@@ -1,6 +1,23 @@
 import 'dart:convert';
 import 'dart:io';
 
+class ChatRequestSettings {
+  const ChatRequestSettings({
+    required this.temperature,
+    required this.maxTokens,
+  });
+
+  final double temperature;
+  final int maxTokens;
+
+  ChatRequestSettings copyWith({double? temperature, int? maxTokens}) {
+    return ChatRequestSettings(
+      temperature: temperature ?? this.temperature,
+      maxTokens: maxTokens ?? this.maxTokens,
+    );
+  }
+}
+
 class ChatResponseStats {
   const ChatResponseStats({
     required this.elapsed,
@@ -31,10 +48,14 @@ class OpenAiChatService {
     'OPENAI_MODEL',
     defaultValue: 'gpt-4.1-mini',
   );
+  static const _defaultMaxCompletionTokens = 1000;
 
   final HttpClient _httpClient;
 
-  Future<ChatResponse> sendPrompt(String prompt) async {
+  Future<ChatResponse> sendPrompt(
+    String prompt, {
+    required ChatRequestSettings settings,
+  }) async {
     if (_apiKey.isEmpty) {
       throw Exception(
         'Не найден OPENAI_API_KEY. Добавьте его в .vscode/launch.json через --dart-define.',
@@ -53,6 +74,11 @@ class OpenAiChatService {
       utf8.encode(
         jsonEncode({
           'model': _model,
+          'temperature': settings.temperature,
+          'max_completion_tokens': settings.maxTokens.clamp(
+            1,
+            _defaultMaxCompletionTokens * 128,
+          ),
           'messages': [
             {'role': 'user', 'content': prompt},
           ],

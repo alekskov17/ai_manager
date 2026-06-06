@@ -5,6 +5,7 @@
 // gestures. You can also use WidgetTester to find child widgets in the widget
 // tree, read text, and verify that the values of widget properties are correct.
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:ai_manager/main.dart';
@@ -18,5 +19,7 @@ void main() {
     expect(find.text('Ответ ChatGPT'), findsOneWidget);
     expect(find.text('Введите промт'), findsOneWidget);
     expect(find.text('Отправить'), findsOneWidget);
+    expect(find.byIcon(Icons.history_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.settings_outlined), findsOneWidget);
   });
 }
