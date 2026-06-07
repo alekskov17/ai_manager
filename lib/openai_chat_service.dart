@@ -3,15 +3,22 @@ import 'dart:io';
 
 class ChatRequestSettings {
   const ChatRequestSettings({
+    required this.model,
     required this.temperature,
     required this.maxTokens,
   });
 
+  final String model;
   final double temperature;
   final int maxTokens;
 
-  ChatRequestSettings copyWith({double? temperature, int? maxTokens}) {
+  ChatRequestSettings copyWith({
+    String? model,
+    double? temperature,
+    int? maxTokens,
+  }) {
     return ChatRequestSettings(
+      model: model ?? this.model,
       temperature: temperature ?? this.temperature,
       maxTokens: maxTokens ?? this.maxTokens,
     );
@@ -49,6 +56,23 @@ class OpenAiChatService {
     defaultValue: 'gpt-4.1-mini',
   );
   static const _defaultMaxCompletionTokens = 1000;
+  static const _defaultTemperature = 1.0;
+  static const supportedModels = <String>[
+    'gpt-5.5',
+    'gpt-5.4-mini',
+    'gpt-5.4-nano',
+    'gpt-4.1-mini',
+    'gpt-4.1',
+    'gpt-4o-mini',
+    'gpt-4o',
+    'gpt-5.1',
+    'gpt-5',
+  ];
+  static const fixedTemperatureModels = <String>{
+    'gpt-5.5',
+    'gpt-5.4-mini',
+    'gpt-5.4-nano',
+  };
 
   final HttpClient _httpClient;
 
@@ -70,21 +94,22 @@ class OpenAiChatService {
 
     request.headers.contentType = ContentType.json;
     request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_apiKey');
-    request.add(
-      utf8.encode(
-        jsonEncode({
-          'model': _model,
-          'temperature': settings.temperature,
-          'max_completion_tokens': settings.maxTokens.clamp(
-            1,
-            _defaultMaxCompletionTokens * 128,
-          ),
-          'messages': [
-            {'role': 'user', 'content': prompt},
-          ],
-        }),
+    final requestBody = <String, Object>{
+      'model': settings.model,
+      'max_completion_tokens': settings.maxTokens.clamp(
+        1,
+        _defaultMaxCompletionTokens * 128,
       ),
-    );
+      'messages': [
+        {'role': 'user', 'content': prompt},
+      ],
+    };
+
+    if (supportsCustomTemperature(settings.model)) {
+      requestBody['temperature'] = settings.temperature;
+    }
+
+    request.add(utf8.encode(jsonEncode(requestBody)));
 
     final response = await request.close();
     final body = await response.transform(utf8.decoder).join();
@@ -118,5 +143,23 @@ class OpenAiChatService {
     );
 
     return ChatResponse(text: content.trim(), stats: stats);
+  }
+
+  static ChatRequestSettings defaultSettings() {
+    return ChatRequestSettings(
+      model: supportedModels.contains(_model) ? _model : supportedModels.first,
+      temperature: supportsCustomTemperature(_model)
+          ? 0.7
+          : _defaultTemperature,
+      maxTokens: 1000,
+    );
+  }
+
+  static bool supportsCustomTemperature(String model) {
+    return !fixedTemperatureModels.contains(model);
+  }
+
+  static double normalizedTemperatureForModel(String model, double value) {
+    return supportsCustomTemperature(model) ? value : _defaultTemperature;
   }
 }

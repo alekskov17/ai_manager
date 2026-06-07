@@ -73,10 +73,7 @@ class _PromptScreenState extends State<PromptScreen> {
   bool _isLoading = false;
   int _nextMessageId = 1;
   int _nextLogId = 1;
-  ChatRequestSettings _settings = const ChatRequestSettings(
-    temperature: 0.7,
-    maxTokens: 1000,
-  );
+  ChatRequestSettings _settings = OpenAiChatService.defaultSettings();
 
   @override
   void dispose() {
@@ -254,7 +251,7 @@ class _PromptScreenState extends State<PromptScreen> {
               Text('Ответ ChatGPT', style: theme.textTheme.titleLarge),
               const SizedBox(height: 8),
               Text(
-                'Temperature: ${_settings.temperature.toStringAsFixed(1)}  |  Max tokens: ${_settings.maxTokens}  |  Логов: ${_logs.length}',
+                'Model: ${_settings.model}  |  Temperature: ${_settings.temperature.toStringAsFixed(1)}  |  Max tokens: ${_settings.maxTokens}  |  Логов: ${_logs.length}',
                 style: theme.textTheme.bodyMedium,
               ),
               const SizedBox(height: 12),
@@ -349,12 +346,14 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  late String _model;
   late double _temperature;
   late final TextEditingController _maxTokensController;
 
   @override
   void initState() {
     super.initState();
+    _model = widget.initialSettings.model;
     _temperature = widget.initialSettings.temperature;
     _maxTokensController = TextEditingController(
       text: widget.initialSettings.maxTokens.toString(),
@@ -376,14 +375,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
 
-    Navigator.of(
-      context,
-    ).pop(ChatRequestSettings(temperature: _temperature, maxTokens: maxTokens));
+    Navigator.of(context).pop(
+      ChatRequestSettings(
+        model: _model,
+        temperature: OpenAiChatService.normalizedTemperatureForModel(
+          _model,
+          _temperature,
+        ),
+        maxTokens: maxTokens,
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final supportsCustomTemperature =
+        OpenAiChatService.supportsCustomTemperature(_model);
 
     return Scaffold(
       appBar: AppBar(title: const Text('Настройки')),
@@ -392,6 +400,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            DropdownButtonFormField<String>(
+              initialValue: _model,
+              decoration: const InputDecoration(
+                labelText: 'Модель',
+                border: OutlineInputBorder(),
+              ),
+              items: OpenAiChatService.supportedModels
+                  .map(
+                    (model) => DropdownMenuItem<String>(
+                      value: model,
+                      child: Text(model),
+                    ),
+                  )
+                  .toList(),
+              onChanged: (value) {
+                if (value == null) {
+                  return;
+                }
+                setState(() {
+                  _model = value;
+                  _temperature =
+                      OpenAiChatService.normalizedTemperatureForModel(
+                        value,
+                        _temperature,
+                      );
+                });
+              },
+            ),
+            const SizedBox(height: 16),
             Text('Temperature', style: theme.textTheme.titleMedium),
             const SizedBox(height: 8),
             Text(
@@ -404,12 +441,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
               max: 2,
               divisions: 20,
               label: _temperature.toStringAsFixed(1),
-              onChanged: (value) {
-                setState(() {
-                  _temperature = value;
-                });
-              },
+              onChanged: supportsCustomTemperature
+                  ? (value) {
+                      setState(() {
+                        _temperature = value;
+                      });
+                    }
+                  : null,
             ),
+            if (!supportsCustomTemperature) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Для выбранной модели поддерживается только temperature = 1.',
+                style: theme.textTheme.bodyMedium,
+              ),
+            ],
             const SizedBox(height: 16),
             TextField(
               controller: _maxTokensController,
@@ -532,7 +578,7 @@ class _LogEntryCard extends StatelessWidget {
           _LogSection(
             title: 'Параметры',
             content:
-                'Temperature: ${log.settings.temperature.toStringAsFixed(1)}\nMax tokens: ${log.settings.maxTokens}',
+                'Model: ${log.settings.model}\nTemperature: ${log.settings.temperature.toStringAsFixed(1)}\nMax tokens: ${log.settings.maxTokens}',
           ),
           const SizedBox(height: 12),
           _LogSection(
@@ -689,10 +735,8 @@ class _ChatMessageCardState extends State<ChatMessageCard> {
                     : ClipRect(
                         child: SizedBox(
                           height: canExpand ? collapsedHeight : null,
-                          child: OverflowBox(
-                            alignment: Alignment.topCenter,
-                            minHeight: 0,
-                            maxHeight: double.infinity,
+                          child: SingleChildScrollView(
+                            physics: const NeverScrollableScrollPhysics(),
                             child: MarkdownBody(
                               data: widget.message.text,
                               selectable: true,
