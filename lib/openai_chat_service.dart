@@ -6,21 +6,43 @@ class ChatRequestSettings {
     required this.model,
     required this.temperature,
     required this.maxTokens,
+    required this.systemPrompt,
   });
 
   final String model;
   final double temperature;
   final int maxTokens;
+  final String systemPrompt;
 
   ChatRequestSettings copyWith({
     String? model,
     double? temperature,
     int? maxTokens,
+    String? systemPrompt,
   }) {
     return ChatRequestSettings(
       model: model ?? this.model,
       temperature: temperature ?? this.temperature,
       maxTokens: maxTokens ?? this.maxTokens,
+      systemPrompt: systemPrompt ?? this.systemPrompt,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'model': model,
+      'temperature': temperature,
+      'maxTokens': maxTokens,
+      'systemPrompt': systemPrompt,
+    };
+  }
+
+  factory ChatRequestSettings.fromJson(Map<String, dynamic> json) {
+    return ChatRequestSettings(
+      model: json['model'] as String,
+      temperature: (json['temperature'] as num).toDouble(),
+      maxTokens: json['maxTokens'] as int,
+      systemPrompt: json['systemPrompt'] as String? ?? '',
     );
   }
 }
@@ -37,6 +59,35 @@ class ChatResponseStats {
   final int? promptTokens;
   final int? completionTokens;
   final int? totalTokens;
+
+  Map<String, dynamic> toJson() {
+    return {
+      'elapsedMs': elapsed.inMilliseconds,
+      'promptTokens': promptTokens,
+      'completionTokens': completionTokens,
+      'totalTokens': totalTokens,
+    };
+  }
+
+  factory ChatResponseStats.fromJson(Map<String, dynamic> json) {
+    return ChatResponseStats(
+      elapsed: Duration(milliseconds: json['elapsedMs'] as int? ?? 0),
+      promptTokens: json['promptTokens'] as int?,
+      completionTokens: json['completionTokens'] as int?,
+      totalTokens: json['totalTokens'] as int?,
+    );
+  }
+}
+
+class ChatCompletionMessage {
+  const ChatCompletionMessage({required this.role, required this.content});
+
+  final String role;
+  final String content;
+
+  Map<String, dynamic> toJson() {
+    return {'role': role, 'content': content};
+  }
 }
 
 class ChatResponse {
@@ -75,10 +126,10 @@ class OpenAiChatService {
   };
 
   final HttpClient _httpClient;
-
   Future<ChatResponse> sendPrompt(
     String prompt, {
     required ChatRequestSettings settings,
+    List<ChatCompletionMessage> history = const [],
   }) async {
     if (_apiKey.isEmpty) {
       throw Exception(
@@ -94,6 +145,11 @@ class OpenAiChatService {
 
     request.headers.contentType = ContentType.json;
     request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_apiKey');
+    final transcript = _buildTranscript(
+      history: history,
+      prompt: prompt,
+      systemPrompt: settings.systemPrompt,
+    );
     final requestBody = <String, Object>{
       'model': settings.model,
       'max_completion_tokens': settings.maxTokens.clamp(
@@ -101,7 +157,7 @@ class OpenAiChatService {
         _defaultMaxCompletionTokens * 128,
       ),
       'messages': [
-        {'role': 'user', 'content': prompt},
+        {'role': 'user', 'content': transcript},
       ],
     };
 
@@ -152,6 +208,7 @@ class OpenAiChatService {
           ? 0.7
           : _defaultTemperature,
       maxTokens: 1000,
+      systemPrompt: '',
     );
   }
 
@@ -161,5 +218,49 @@ class OpenAiChatService {
 
   static double normalizedTemperatureForModel(String model, double value) {
     return supportsCustomTemperature(model) ? value : _defaultTemperature;
+  }
+
+  static String _buildTranscript({
+    required List<ChatCompletionMessage> history,
+    required String prompt,
+    required String systemPrompt,
+  }) {
+    final buffer = StringBuffer();
+    final trimmedSystemPrompt = systemPrompt.trim();
+
+    if (trimmedSystemPrompt.isNotEmpty) {
+      buffer
+        ..writeln(
+          'Это основной промт правила которого нужно учитывать всегда при формирование ответа:',
+        )
+        ..writeln(trimmedSystemPrompt)
+        ..writeln();
+    }
+
+    for (final message in history) {
+      if (message.role == 'user') {
+        buffer
+          ..writeln('Запрос')
+          ..writeln('пользователь написал')
+          ..writeln(message.content.trim())
+          ..writeln();
+        continue;
+      }
+
+      if (message.role == 'assistant') {
+        buffer
+          ..writeln('Ответ')
+          ..writeln('Чат ответил')
+          ..writeln(message.content.trim())
+          ..writeln();
+      }
+    }
+
+    buffer
+      ..writeln('Запрос')
+      ..writeln('пользователь написал')
+      ..writeln(prompt.trim());
+
+    return buffer.toString().trim();
   }
 }

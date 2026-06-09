@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 
+import 'chat_store.dart';
 import 'openai_chat_service.dart';
 
 void main() {
@@ -9,7 +10,9 @@ void main() {
 }
 
 class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+  const MyApp({super.key, this.chatStore});
+
+  final ChatStore? chatStore;
 
   @override
   Widget build(BuildContext context) {
@@ -21,43 +24,15 @@ class MyApp extends StatelessWidget {
           brightness: Brightness.light,
         ),
       ),
-      home: const PromptScreen(),
+      home: PromptScreen(chatStore: chatStore),
     );
   }
 }
 
-class ChatMessage {
-  const ChatMessage({required this.id, required this.text, this.stats});
-
-  final int id;
-  final String text;
-  final ChatResponseStats? stats;
-}
-
-class ChatLogEntry {
-  const ChatLogEntry({
-    required this.id,
-    required this.createdAt,
-    required this.prompt,
-    required this.settings,
-    required this.response,
-    this.stats,
-    this.error,
-  });
-
-  final int id;
-  final DateTime createdAt;
-  final String prompt;
-  final ChatRequestSettings settings;
-  final String response;
-  final ChatResponseStats? stats;
-  final String? error;
-
-  bool get isError => error != null;
-}
-
 class PromptScreen extends StatefulWidget {
-  const PromptScreen({super.key});
+  const PromptScreen({super.key, this.chatStore});
+
+  final ChatStore? chatStore;
 
   @override
   State<PromptScreen> createState() => _PromptScreenState();
@@ -67,19 +42,145 @@ class _PromptScreenState extends State<PromptScreen> {
   final _promptController = TextEditingController();
   final _chatService = OpenAiChatService();
   final _scrollController = ScrollController();
+  late final ChatStore _chatStore;
 
-  final List<ChatMessage> _responses = [];
-  final List<ChatLogEntry> _logs = [];
-  bool _isLoading = false;
-  int _nextMessageId = 1;
-  int _nextLogId = 1;
-  ChatRequestSettings _settings = OpenAiChatService.defaultSettings();
+  List<ChatSession> _chats = [];
+  String? _selectedChatId;
+  int _nextChatNumber = 1;
+  bool _isInitializing = true;
+  bool _isSending = false;
+
+  ChatSession? get _selectedChat {
+    if (_selectedChatId == null) {
+      return null;
+    }
+
+    try {
+      return _chats.firstWhere((chat) => chat.id == _selectedChatId);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _chatStore = widget.chatStore ?? ChatStore();
+    _loadChats();
+  }
 
   @override
   void dispose() {
     _promptController.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadChats() async {
+    try {
+      final snapshot = await _chatStore.load();
+      if (!mounted) {
+        return;
+      }
+
+      if (snapshot == null || snapshot.chats.isEmpty) {
+        final chat = _createEmptyChat(id: _generateChatId(1), number: 1);
+        setState(() {
+          _chats = [chat];
+          _selectedChatId = chat.id;
+          _nextChatNumber = 2;
+          _isInitializing = false;
+        });
+        await _persistChats();
+        return;
+      }
+
+      setState(() {
+        _chats = snapshot.chats;
+        _selectedChatId = snapshot.selectedChatId ?? snapshot.chats.first.id;
+        _nextChatNumber = snapshot.nextChatNumber;
+        _isInitializing = false;
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+
+      final chat = _createEmptyChat(id: _generateChatId(1), number: 1);
+      setState(() {
+        _chats = [chat];
+        _selectedChatId = chat.id;
+        _nextChatNumber = 2;
+        _isInitializing = false;
+      });
+    }
+  }
+
+  Future<void> _persistChats() {
+    return _chatStore.save(
+      ChatStoreSnapshot(
+        selectedChatId: _selectedChatId,
+        chats: _chats,
+        nextChatNumber: _nextChatNumber,
+      ),
+    );
+  }
+
+  ChatSession _createEmptyChat({required String id, required int number}) {
+    return ChatSession(
+      id: id,
+      title: 'Новый чат $number',
+      settings: OpenAiChatService.defaultSettings(),
+      messages: const [],
+      logs: const [],
+      nextMessageId: 1,
+      nextLogId: 1,
+    );
+  }
+
+  String _generateChatId(int number) {
+    return 'chat_${DateTime.now().millisecondsSinceEpoch}_$number';
+  }
+
+  Future<void> _createNewChat() async {
+    final number = _nextChatNumber;
+    final chat = _createEmptyChat(id: _generateChatId(number), number: number);
+
+    setState(() {
+      _chats = [..._chats, chat];
+      _selectedChatId = chat.id;
+      _nextChatNumber = number + 1;
+    });
+
+    await _persistChats();
+  }
+
+  void _selectChat(String chatId) {
+    setState(() {
+      _selectedChatId = chatId;
+    });
+  }
+
+  Future<void> _updateSelectedChat(ChatSession updatedChat) async {
+    setState(() {
+      _chats = _chats
+          .map((chat) => chat.id == updatedChat.id ? updatedChat : chat)
+          .toList();
+    });
+    await _persistChats();
+  }
+
+  ChatSession _renameChatIfNeeded(ChatSession chat, String prompt) {
+    final trimmed = prompt.trim();
+    if (!chat.title.startsWith('Новый чат') || trimmed.isEmpty) {
+      return chat;
+    }
+
+    final singleLine = trimmed.replaceAll(RegExp(r'\s+'), ' ');
+    final nextTitle = singleLine.length > 40
+        ? '${singleLine.substring(0, 40)}...'
+        : singleLine;
+    return chat.copyWith(title: nextTitle);
   }
 
   Future<void> _scrollToBottom() async {
@@ -95,41 +196,15 @@ class _PromptScreenState extends State<PromptScreen> {
     );
   }
 
-  void _addResponse(String text, {ChatResponseStats? stats}) {
-    setState(() {
-      _responses.add(
-        ChatMessage(id: _nextMessageId++, text: text, stats: stats),
-      );
-    });
-  }
-
-  void _addLog({
-    required String prompt,
-    required ChatRequestSettings settings,
-    required String response,
-    ChatResponseStats? stats,
-    String? error,
-  }) {
-    setState(() {
-      _logs.insert(
-        0,
-        ChatLogEntry(
-          id: _nextLogId++,
-          createdAt: DateTime.now(),
-          prompt: prompt,
-          settings: settings,
-          response: response,
-          stats: stats,
-          error: error,
-        ),
-      );
-    });
-  }
-
   Future<void> _openSettings() async {
+    final chat = _selectedChat;
+    if (chat == null) {
+      return;
+    }
+
     final settings = await Navigator.of(context).push<ChatRequestSettings>(
       MaterialPageRoute(
-        builder: (_) => SettingsScreen(initialSettings: _settings),
+        builder: (_) => SettingsScreen(initialSettings: chat.settings),
       ),
     );
 
@@ -137,49 +212,108 @@ class _PromptScreenState extends State<PromptScreen> {
       return;
     }
 
-    setState(() {
-      _settings = settings;
-    });
+    await _updateSelectedChat(chat.copyWith(settings: settings));
   }
 
   Future<void> _openLogs() async {
+    final chat = _selectedChat;
+    if (chat == null) {
+      return;
+    }
+
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (_) =>
-            LogsScreen(logs: List<ChatLogEntry>.unmodifiable(_logs)),
+        builder: (_) => LogsScreen(
+          chatTitle: chat.title,
+          logs: List<ChatLogRecord>.unmodifiable(chat.logs),
+        ),
       ),
     );
   }
 
+  List<ChatCompletionMessage> _buildHistory(ChatSession chat) {
+    return chat.messages
+        .map(
+          (message) =>
+              ChatCompletionMessage(role: message.role, content: message.text),
+        )
+        .toList();
+  }
+
   Future<void> _sendPrompt() async {
+    final chat = _selectedChat;
     final prompt = _promptController.text.trim();
-    if (prompt.isEmpty || _isLoading) {
+    if (chat == null || prompt.isEmpty || _isSending) {
       return;
     }
 
-    final requestSettings = _settings;
+    final requestSettings = chat.settings;
+    final history = _buildHistory(chat);
+    final userMessage = ChatMessageRecord(
+      id: chat.nextMessageId,
+      role: 'user',
+      text: prompt,
+      createdAt: DateTime.now(),
+    );
 
     FocusScope.of(context).unfocus();
-    setState(() {
-      _isLoading = true;
-    });
     _promptController.clear();
+
+    final chatWithPrompt = _renameChatIfNeeded(
+      chat.copyWith(
+        messages: [...chat.messages, userMessage],
+        nextMessageId: chat.nextMessageId + 1,
+      ),
+      prompt,
+    );
+
+    setState(() {
+      _isSending = true;
+      _chats = _chats
+          .map((item) => item.id == chat.id ? chatWithPrompt : item)
+          .toList();
+    });
+    await _persistChats();
+    await _scrollToBottom();
 
     try {
       final response = await _chatService.sendPrompt(
         prompt,
         settings: requestSettings,
+        history: history,
       );
       if (!mounted) {
         return;
       }
 
-      _addResponse(response.text, stats: response.stats);
-      _addLog(
+      final currentChat = _selectedChat;
+      if (currentChat == null || currentChat.id != chat.id) {
+        return;
+      }
+
+      final assistantMessage = ChatMessageRecord(
+        id: currentChat.nextMessageId,
+        role: 'assistant',
+        text: response.text,
+        createdAt: DateTime.now(),
+        stats: response.stats,
+      );
+      final log = ChatLogRecord(
+        id: currentChat.nextLogId,
+        createdAt: DateTime.now(),
         prompt: prompt,
         settings: requestSettings,
         response: response.text,
         stats: response.stats,
+      );
+
+      await _updateSelectedChat(
+        currentChat.copyWith(
+          messages: [...currentChat.messages, assistantMessage],
+          logs: [log, ...currentChat.logs],
+          nextMessageId: currentChat.nextMessageId + 1,
+          nextLogId: currentChat.nextLogId + 1,
+        ),
       );
       await _scrollToBottom();
     } catch (error) {
@@ -187,19 +321,40 @@ class _PromptScreenState extends State<PromptScreen> {
         return;
       }
 
-      final message = 'Ошибка: $error';
-      _addResponse(message);
-      _addLog(
+      final currentChat = _selectedChat;
+      if (currentChat == null || currentChat.id != chat.id) {
+        return;
+      }
+
+      final errorText = 'Ошибка: $error';
+      final assistantMessage = ChatMessageRecord(
+        id: currentChat.nextMessageId,
+        role: 'assistant',
+        text: errorText,
+        createdAt: DateTime.now(),
+      );
+      final log = ChatLogRecord(
+        id: currentChat.nextLogId,
+        createdAt: DateTime.now(),
         prompt: prompt,
         settings: requestSettings,
-        response: message,
+        response: errorText,
         error: error.toString(),
+      );
+
+      await _updateSelectedChat(
+        currentChat.copyWith(
+          messages: [...currentChat.messages, assistantMessage],
+          logs: [log, ...currentChat.logs],
+          nextMessageId: currentChat.nextMessageId + 1,
+          nextLogId: currentChat.nextLogId + 1,
+        ),
       );
       await _scrollToBottom();
     } finally {
       if (mounted) {
         setState(() {
-          _isLoading = false;
+          _isSending = false;
         });
       }
     }
@@ -216,122 +371,243 @@ class _PromptScreenState extends State<PromptScreen> {
     ).showSnackBar(const SnackBar(content: Text('Сообщение скопировано')));
   }
 
-  void _deleteMessage(int id) {
-    setState(() {
-      _responses.removeWhere((message) => message.id == id);
-    });
+  Future<void> _deleteMessage(int id) async {
+    final chat = _selectedChat;
+    if (chat == null) {
+      return;
+    }
+
+    await _updateSelectedChat(
+      chat.copyWith(
+        messages: chat.messages.where((message) => message.id != id).toList(),
+      ),
+    );
+  }
+
+  Future<void> _clearCurrentChatHistory() async {
+    final chat = _selectedChat;
+    if (chat == null) {
+      return;
+    }
+
+    final shouldClear = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('Очистить историю?'),
+          content: const Text(
+            'Будут удалены все сообщения и логи текущего чата. Настройки чата сохранятся.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Очистить'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (shouldClear != true) {
+      return;
+    }
+
+    await _updateSelectedChat(
+      chat.copyWith(
+        messages: const [],
+        logs: const [],
+        nextMessageId: 1,
+        nextLogId: 1,
+      ),
+    );
+  }
+
+  Widget _buildChatList(ThemeData theme) {
+    return Container(
+      width: 280,
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerLowest,
+        border: Border(
+          right: BorderSide(color: theme.colorScheme.outlineVariant),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: FilledButton.icon(
+              onPressed: _createNewChat,
+              icon: const Icon(Icons.add_comment_outlined),
+              label: const Text('Новый чат'),
+            ),
+          ),
+          Expanded(
+            child: ListView.separated(
+              itemCount: _chats.length,
+              separatorBuilder: (_, _) =>
+                  Divider(height: 1, color: theme.colorScheme.outlineVariant),
+              itemBuilder: (context, index) {
+                final chat = _chats[index];
+                final isSelected = chat.id == _selectedChatId;
+                return ListTile(
+                  selected: isSelected,
+                  leading: const Icon(Icons.chat_bubble_outline),
+                  title: Text(
+                    chat.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    'Сообщений: ${chat.messages.length}',
+                    maxLines: 1,
+                  ),
+                  onTap: () => _selectChat(chat.id),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildConversationArea(ThemeData theme, ChatSession chat) {
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(chat.title, style: theme.textTheme.titleLarge),
+          const SizedBox(height: 8),
+          Text(
+            'Model: ${chat.settings.model}  |  Temperature: ${chat.settings.temperature.toStringAsFixed(1)}  |  Max tokens: ${chat.settings.maxTokens}  |  Логов: ${chat.logs.length}',
+            style: theme.textTheme.bodyMedium,
+          ),
+          if (chat.settings.systemPrompt.trim().isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text('Системный промт: задан', style: theme.textTheme.bodySmall),
+          ],
+          const SizedBox(height: 12),
+          Expanded(
+            child: Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: chat.messages.isEmpty
+                  ? Center(
+                      child: Text(
+                        'Сообщения этого чата появятся здесь.',
+                        style: theme.textTheme.bodyLarge,
+                      ),
+                    )
+                  : Scrollbar(
+                      controller: _scrollController,
+                      thumbVisibility: true,
+                      child: ListView.separated(
+                        controller: _scrollController,
+                        itemCount: chat.messages.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 12),
+                        itemBuilder: (context, index) {
+                          final message = chat.messages[index];
+                          return ConversationMessageCard(
+                            key: ValueKey('${chat.id}_${message.id}'),
+                            message: message,
+                            onCopy: () => _copyMessage(message.text),
+                            onDelete: () => _deleteMessage(message.id),
+                          );
+                        },
+                      ),
+                    ),
+            ),
+          ),
+          if (_isSending) ...[
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  'Ждём ответ от ChatGPT...',
+                  style: theme.textTheme.bodyMedium,
+                ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 16),
+          TextField(
+            controller: _promptController,
+            minLines: 3,
+            maxLines: 4,
+            decoration: const InputDecoration(
+              labelText: 'Введите промт',
+              hintText: 'Напишите сообщение для ChatGPT',
+              border: OutlineInputBorder(),
+            ),
+            onSubmitted: (_) => _sendPrompt(),
+          ),
+          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerRight,
+            child: ElevatedButton.icon(
+              onPressed: _isSending ? null : _sendPrompt,
+              icon: const Icon(Icons.send),
+              label: Text(_isSending ? 'Отправляется...' : 'Отправить'),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final selectedChat = _selectedChat;
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('AI Manager'),
         actions: [
           IconButton(
-            onPressed: _openLogs,
+            onPressed: selectedChat == null ? null : _clearCurrentChatHistory,
+            tooltip: 'Очистить историю',
+            icon: const Icon(Icons.delete_sweep_outlined),
+          ),
+          IconButton(
+            onPressed: selectedChat == null ? null : _openLogs,
             tooltip: 'Логи',
             icon: const Icon(Icons.history_outlined),
           ),
           IconButton(
-            onPressed: _openSettings,
-            tooltip: 'Настройки',
+            onPressed: selectedChat == null ? null : _openSettings,
+            tooltip: 'Настройки чата',
             icon: const Icon(Icons.settings_outlined),
           ),
         ],
       ),
-      body: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text('Ответ ChatGPT', style: theme.textTheme.titleLarge),
-              const SizedBox(height: 8),
-              Text(
-                'Model: ${_settings.model}  |  Temperature: ${_settings.temperature.toStringAsFixed(1)}  |  Max tokens: ${_settings.maxTokens}  |  Логов: ${_logs.length}',
-                style: theme.textTheme.bodyMedium,
-              ),
-              const SizedBox(height: 12),
-              Expanded(
-                child: Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: _responses.isEmpty
-                      ? Center(
-                          child: Text(
-                            'Ответы ChatGPT появятся здесь.',
-                            style: theme.textTheme.bodyLarge,
-                          ),
-                        )
-                      : Scrollbar(
-                          controller: _scrollController,
-                          thumbVisibility: true,
-                          child: ListView.separated(
-                            controller: _scrollController,
-                            itemCount: _responses.length,
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(height: 12),
-                            itemBuilder: (context, index) {
-                              final message = _responses[index];
-                              return ChatMessageCard(
-                                key: ValueKey(message.id),
-                                message: message,
-                                onCopy: () => _copyMessage(message.text),
-                                onDelete: () => _deleteMessage(message.id),
-                              );
-                            },
-                          ),
-                        ),
-                ),
-              ),
-              if (_isLoading) ...[
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                    const SizedBox(width: 10),
-                    Text(
-                      'Ждём ответ от ChatGPT...',
-                      style: theme.textTheme.bodyMedium,
-                    ),
-                  ],
+      body: _isInitializing
+          ? const Center(child: CircularProgressIndicator())
+          : Row(
+              children: [
+                _buildChatList(theme),
+                Expanded(
+                  child: selectedChat == null
+                      ? const Center(child: Text('Выберите чат'))
+                      : _buildConversationArea(theme, selectedChat),
                 ),
               ],
-              const SizedBox(height: 16),
-              TextField(
-                controller: _promptController,
-                minLines: 3,
-                maxLines: 4,
-                decoration: const InputDecoration(
-                  labelText: 'Введите промт',
-                  hintText: 'Напишите сообщение для ChatGPT',
-                  border: OutlineInputBorder(),
-                ),
-                onSubmitted: (_) => _sendPrompt(),
-              ),
-              const SizedBox(height: 12),
-              Align(
-                alignment: Alignment.centerRight,
-                child: ElevatedButton.icon(
-                  onPressed: _isLoading ? null : _sendPrompt,
-                  icon: const Icon(Icons.send),
-                  label: Text(_isLoading ? 'Отправляется...' : 'Отправить'),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+            ),
     );
   }
 }
@@ -349,6 +625,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late String _model;
   late double _temperature;
   late final TextEditingController _maxTokensController;
+  late final TextEditingController _systemPromptController;
 
   @override
   void initState() {
@@ -358,11 +635,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _maxTokensController = TextEditingController(
       text: widget.initialSettings.maxTokens.toString(),
     );
+    _systemPromptController = TextEditingController(
+      text: widget.initialSettings.systemPrompt,
+    );
   }
 
   @override
   void dispose() {
     _maxTokensController.dispose();
+    _systemPromptController.dispose();
     super.dispose();
   }
 
@@ -383,6 +664,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _temperature,
         ),
         maxTokens: maxTokens,
+        systemPrompt: _systemPromptController.text.trim(),
       ),
     );
   }
@@ -394,7 +676,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         OpenAiChatService.supportsCustomTemperature(_model);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Настройки')),
+      appBar: AppBar(title: const Text('Настройки чата')),
       body: Padding(
         padding: const EdgeInsets.all(24),
         child: Column(
@@ -468,8 +750,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ),
             const SizedBox(height: 16),
+            TextField(
+              controller: _systemPromptController,
+              minLines: 4,
+              maxLines: 8,
+              decoration: const InputDecoration(
+                labelText: 'Системный промт',
+                hintText: 'Введите правила для ответов этого чата',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 16),
             Text(
-              'Новые значения будут применяться ко всем следующим запросам.',
+              'Эти настройки будут использоваться только для текущего чата.',
               style: theme.textTheme.bodyMedium,
             ),
             const Spacer(),
@@ -489,16 +782,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
 }
 
 class LogsScreen extends StatelessWidget {
-  const LogsScreen({super.key, required this.logs});
+  const LogsScreen({super.key, required this.chatTitle, required this.logs});
 
-  final List<ChatLogEntry> logs;
+  final String chatTitle;
+  final List<ChatLogRecord> logs;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Логи запросов')),
+      appBar: AppBar(title: Text('Логи: $chatTitle')),
       body: Padding(
         padding: const EdgeInsets.all(24),
         child: logs.isEmpty
@@ -513,7 +807,7 @@ class LogsScreen extends StatelessWidget {
                 separatorBuilder: (_, _) => const SizedBox(height: 12),
                 itemBuilder: (context, index) {
                   final log = logs[index];
-                  return _LogEntryCard(log: log);
+                  return LogEntryCard(log: log);
                 },
               ),
       ),
@@ -521,10 +815,10 @@ class LogsScreen extends StatelessWidget {
   }
 }
 
-class _LogEntryCard extends StatelessWidget {
-  const _LogEntryCard({required this.log});
+class LogEntryCard extends StatelessWidget {
+  const LogEntryCard({super.key, required this.log});
 
-  final ChatLogEntry log;
+  final ChatLogRecord log;
 
   @override
   Widget build(BuildContext context) {
@@ -573,21 +867,21 @@ class _LogEntryCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
-          _LogSection(title: 'Промт', content: log.prompt),
+          LogSection(title: 'Промт', content: log.prompt),
           const SizedBox(height: 12),
-          _LogSection(
+          LogSection(
             title: 'Параметры',
             content:
-                'Model: ${log.settings.model}\nTemperature: ${log.settings.temperature.toStringAsFixed(1)}\nMax tokens: ${log.settings.maxTokens}',
+                'Model: ${log.settings.model}\nTemperature: ${log.settings.temperature.toStringAsFixed(1)}\nMax tokens: ${log.settings.maxTokens}\nSystem prompt: ${log.settings.systemPrompt.trim().isEmpty ? 'не задан' : 'задан'}',
           ),
           const SizedBox(height: 12),
-          _LogSection(
+          LogSection(
             title: log.isError ? 'Ошибка ответа' : 'Ответ',
             content: log.response,
           ),
           if (log.stats != null) ...[
             const SizedBox(height: 12),
-            _LogSection(title: 'Статистика', content: _formatStats(log.stats!)),
+            LogSection(title: 'Статистика', content: _formatStats(log.stats!)),
           ],
         ],
       ),
@@ -630,8 +924,8 @@ class _LogEntryCard extends StatelessWidget {
   }
 }
 
-class _LogSection extends StatelessWidget {
-  const _LogSection({required this.title, required this.content});
+class LogSection extends StatelessWidget {
+  const LogSection({super.key, required this.title, required this.content});
 
   final String title;
   final String content;
@@ -658,137 +952,222 @@ class _LogSection extends StatelessWidget {
   }
 }
 
-class ChatMessageCard extends StatefulWidget {
-  const ChatMessageCard({
+class ConversationMessageCard extends StatefulWidget {
+  const ConversationMessageCard({
     super.key,
     required this.message,
     required this.onCopy,
     required this.onDelete,
   });
 
-  final ChatMessage message;
+  final ChatMessageRecord message;
   final VoidCallback onCopy;
   final VoidCallback onDelete;
 
   @override
-  State<ChatMessageCard> createState() => _ChatMessageCardState();
+  State<ConversationMessageCard> createState() =>
+      _ConversationMessageCardState();
 }
 
-class _ChatMessageCardState extends State<ChatMessageCard> {
-  static const _collapsedMaxLines = 4;
+class _ConversationMessageCardState extends State<ConversationMessageCard> {
   bool _isExpanded = false;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final isAssistant = widget.message.role == 'assistant';
+
+    return Align(
+      alignment: isAssistant ? Alignment.centerLeft : Alignment.centerRight,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 900),
+        child: Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: isAssistant
+                ? theme.colorScheme.surface
+                : theme.colorScheme.primaryContainer,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: isAssistant
+              ? _AssistantMessageBody(
+                  message: widget.message,
+                  isExpanded: _isExpanded,
+                  onToggleExpanded: () {
+                    setState(() {
+                      _isExpanded = !_isExpanded;
+                    });
+                  },
+                  onCopy: widget.onCopy,
+                  onDelete: widget.onDelete,
+                )
+              : _UserMessageBody(
+                  message: widget.message,
+                  onCopy: widget.onCopy,
+                  onDelete: widget.onDelete,
+                ),
+        ),
+      ),
+    );
+  }
+}
+
+class _UserMessageBody extends StatelessWidget {
+  const _UserMessageBody({
+    required this.message,
+    required this.onCopy,
+    required this.onDelete,
+  });
+
+  final ChatMessageRecord message;
+  final VoidCallback onCopy;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('Вы', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 8),
+        SelectableText(message.text, style: theme.textTheme.bodyLarge),
+        const SizedBox(height: 8),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: [
+            IconButton(
+              onPressed: onCopy,
+              tooltip: 'Копировать',
+              icon: const Icon(Icons.content_copy_outlined),
+            ),
+            IconButton(
+              onPressed: onDelete,
+              tooltip: 'Удалить',
+              icon: const Icon(Icons.delete_outline),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _AssistantMessageBody extends StatelessWidget {
+  const _AssistantMessageBody({
+    required this.message,
+    required this.isExpanded,
+    required this.onToggleExpanded,
+    required this.onCopy,
+    required this.onDelete,
+  });
+
+  final ChatMessageRecord message;
+  final bool isExpanded;
+  final VoidCallback onToggleExpanded;
+  final VoidCallback onCopy;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final textStyle = theme.textTheme.bodyLarge ?? const TextStyle();
+    final markdownStyleSheet = MarkdownStyleSheet.fromTheme(theme).copyWith(
+      p: textStyle,
+      code: theme.textTheme.bodyMedium?.copyWith(
+        fontFamily: 'monospace',
+        backgroundColor: theme.colorScheme.surfaceContainerHighest,
+      ),
+      codeblockDecoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      blockquoteDecoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+        border: Border(
+          left: BorderSide(color: theme.colorScheme.primary, width: 3),
+        ),
+      ),
+    );
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final textStyle = theme.textTheme.bodyLarge ?? const TextStyle();
         final lineHeight =
             (textStyle.fontSize ?? 16) * (textStyle.height ?? 1.4);
-        final collapsedHeight = lineHeight * _collapsedMaxLines + 12;
+        final collapsedHeight = lineHeight * 4 + 12;
         final textPainter = TextPainter(
-          text: TextSpan(text: widget.message.text, style: textStyle),
-          maxLines: _collapsedMaxLines,
+          text: TextSpan(text: message.text, style: textStyle),
+          maxLines: 4,
           textDirection: Directionality.of(context),
         )..layout(maxWidth: constraints.maxWidth - 28);
-
         final canExpand = textPainter.didExceedMaxLines;
-        final markdownStyleSheet = MarkdownStyleSheet.fromTheme(theme).copyWith(
-          p: textStyle,
-          code: theme.textTheme.bodyMedium?.copyWith(
-            fontFamily: 'monospace',
-            backgroundColor: theme.colorScheme.surfaceContainerHighest,
-          ),
-          codeblockDecoration: BoxDecoration(
-            color: theme.colorScheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          blockquoteDecoration: BoxDecoration(
-            color: theme.colorScheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(8),
-            border: Border(
-              left: BorderSide(color: theme.colorScheme.primary, width: 3),
-            ),
-          ),
-        );
 
-        return Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: theme.colorScheme.surface,
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              AnimatedSize(
-                duration: const Duration(milliseconds: 180),
-                curve: Curves.easeOut,
-                child: _isExpanded
-                    ? MarkdownBody(
-                        data: widget.message.text,
-                        selectable: true,
-                        styleSheet: markdownStyleSheet,
-                      )
-                    : ClipRect(
-                        child: SizedBox(
-                          height: canExpand ? collapsedHeight : null,
-                          child: SingleChildScrollView(
-                            physics: const NeverScrollableScrollPhysics(),
-                            child: MarkdownBody(
-                              data: widget.message.text,
-                              selectable: true,
-                              styleSheet: markdownStyleSheet,
-                            ),
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('Ассистент', style: theme.textTheme.titleSmall),
+            const SizedBox(height: 8),
+            AnimatedSize(
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOut,
+              child: isExpanded
+                  ? MarkdownBody(
+                      data: message.text,
+                      selectable: true,
+                      styleSheet: markdownStyleSheet,
+                    )
+                  : ClipRect(
+                      child: SizedBox(
+                        height: canExpand ? collapsedHeight : null,
+                        child: SingleChildScrollView(
+                          physics: const NeverScrollableScrollPhysics(),
+                          child: MarkdownBody(
+                            data: message.text,
+                            selectable: true,
+                            styleSheet: markdownStyleSheet,
                           ),
                         ),
                       ),
-              ),
-              const SizedBox(height: 8),
-              if (widget.message.stats != null) ...[
-                _MessageStats(stats: widget.message.stats!),
-                const SizedBox(height: 8),
-              ],
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  IconButton(
-                    onPressed: canExpand
-                        ? () {
-                            setState(() {
-                              _isExpanded = !_isExpanded;
-                            });
-                          }
-                        : null,
-                    tooltip: _isExpanded ? 'Свернуть' : 'Развернуть',
-                    icon: Icon(
-                      _isExpanded ? Icons.unfold_less : Icons.unfold_more,
                     ),
-                  ),
-                  IconButton(
-                    onPressed: widget.onCopy,
-                    tooltip: 'Копировать',
-                    icon: const Icon(Icons.content_copy_outlined),
-                  ),
-                  IconButton(
-                    onPressed: widget.onDelete,
-                    tooltip: 'Удалить',
-                    icon: const Icon(Icons.delete_outline),
-                  ),
-                ],
-              ),
+            ),
+            const SizedBox(height: 8),
+            if (message.stats != null) ...[
+              MessageStats(stats: message.stats!),
+              const SizedBox(height: 8),
             ],
-          ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                IconButton(
+                  onPressed: canExpand ? onToggleExpanded : null,
+                  tooltip: isExpanded ? 'Свернуть' : 'Развернуть',
+                  icon: Icon(
+                    isExpanded ? Icons.unfold_less : Icons.unfold_more,
+                  ),
+                ),
+                IconButton(
+                  onPressed: onCopy,
+                  tooltip: 'Копировать',
+                  icon: const Icon(Icons.content_copy_outlined),
+                ),
+                IconButton(
+                  onPressed: onDelete,
+                  tooltip: 'Удалить',
+                  icon: const Icon(Icons.delete_outline),
+                ),
+              ],
+            ),
+          ],
         );
       },
     );
   }
 }
 
-class _MessageStats extends StatelessWidget {
-  const _MessageStats({required this.stats});
+class MessageStats extends StatelessWidget {
+  const MessageStats({super.key, required this.stats});
 
   final ChatResponseStats stats;
 
