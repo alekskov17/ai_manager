@@ -477,6 +477,8 @@ class _PromptScreenState extends State<PromptScreen> {
   }
 
   Widget _buildConversationArea(ThemeData theme, ChatSession chat) {
+    final chatStats = ChatSummaryStats.fromLogs(chat.logs);
+
     return Padding(
       padding: const EdgeInsets.all(24),
       child: Column(
@@ -491,6 +493,17 @@ class _PromptScreenState extends State<PromptScreen> {
           if (chat.settings.systemPrompt.trim().isNotEmpty) ...[
             const SizedBox(height: 8),
             Text('Системный промт: задан', style: theme.textTheme.bodySmall),
+          ],
+          if (chat.settings.enforceContextWindowLimit) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Ограничение окна контекста: включено (${chat.settings.contextWindowLimit ?? OpenAiChatService.contextWindowForModel(chat.settings.model)} токенов)',
+              style: theme.textTheme.bodySmall,
+            ),
+          ],
+          if (chatStats.hasData) ...[
+            const SizedBox(height: 8),
+            ChatSummaryStatsCard(stats: chatStats),
           ],
           const SizedBox(height: 12),
           Expanded(
@@ -624,7 +637,9 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   late String _model;
   late double _temperature;
+  late bool _enforceContextWindowLimit;
   late final TextEditingController _maxTokensController;
+  late final TextEditingController _contextWindowLimitController;
   late final TextEditingController _systemPromptController;
 
   @override
@@ -632,8 +647,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.initState();
     _model = widget.initialSettings.model;
     _temperature = widget.initialSettings.temperature;
+    _enforceContextWindowLimit =
+        widget.initialSettings.enforceContextWindowLimit;
     _maxTokensController = TextEditingController(
       text: widget.initialSettings.maxTokens.toString(),
+    );
+    _contextWindowLimitController = TextEditingController(
+      text: widget.initialSettings.contextWindowLimit?.toString() ?? '',
     );
     _systemPromptController = TextEditingController(
       text: widget.initialSettings.systemPrompt,
@@ -643,15 +663,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     _maxTokensController.dispose();
+    _contextWindowLimitController.dispose();
     _systemPromptController.dispose();
     super.dispose();
   }
 
   void _saveSettings() {
     final maxTokens = int.tryParse(_maxTokensController.text.trim());
+    final rawContextLimit = _contextWindowLimitController.text.trim();
+    final contextWindowLimit = rawContextLimit.isEmpty
+        ? null
+        : int.tryParse(rawContextLimit);
     if (maxTokens == null || maxTokens <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Введите корректное ограничение токенов')),
+      );
+      return;
+    }
+    if (contextWindowLimit != null && contextWindowLimit <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Введите корректный лимит окна контекста'),
+        ),
       );
       return;
     }
@@ -665,6 +698,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         maxTokens: maxTokens,
         systemPrompt: _systemPromptController.text.trim(),
+        enforceContextWindowLimit: _enforceContextWindowLimit,
+        contextWindowLimit: contextWindowLimit,
       ),
     );
   }
@@ -760,6 +795,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 border: OutlineInputBorder(),
               ),
             ),
+            const SizedBox(height: 16),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              value: _enforceContextWindowLimit,
+              title: const Text('Принудительно ограничивать окно контекста'),
+              subtitle: Text(
+                'Если включено, приложение отправляет в модель только ту часть истории, которая помещается в окно контекста. Лимит модели: ${OpenAiChatService.contextWindowForModel(_model)} токенов.',
+              ),
+              onChanged: (value) {
+                setState(() {
+                  _enforceContextWindowLimit = value;
+                });
+              },
+            ),
+            if (_enforceContextWindowLimit) ...[
+              const SizedBox(height: 16),
+              TextField(
+                controller: _contextWindowLimitController,
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                decoration: InputDecoration(
+                  labelText: 'Лимит окна контекста',
+                  hintText:
+                      'Пусто = лимит модели (${OpenAiChatService.contextWindowForModel(_model)})',
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
             Text(
               'Эти настройки будут использоваться только для текущего чата.',
@@ -872,7 +935,7 @@ class LogEntryCard extends StatelessWidget {
           LogSection(
             title: 'Параметры',
             content:
-                'Model: ${log.settings.model}\nTemperature: ${log.settings.temperature.toStringAsFixed(1)}\nMax tokens: ${log.settings.maxTokens}\nSystem prompt: ${log.settings.systemPrompt.trim().isEmpty ? 'не задан' : 'задан'}',
+                'Model: ${log.settings.model}\nTemperature: ${log.settings.temperature.toStringAsFixed(1)}\nMax tokens: ${log.settings.maxTokens}\nSystem prompt: ${log.settings.systemPrompt.trim().isEmpty ? 'не задан' : 'задан'}\nForce context limit: ${log.settings.enforceContextWindowLimit ? 'on' : 'off'}\nContext window limit: ${log.settings.contextWindowLimit ?? OpenAiChatService.contextWindowForModel(log.settings.model)}',
           ),
           const SizedBox(height: 12),
           LogSection(
@@ -1202,6 +1265,95 @@ class MessageStats extends StatelessWidget {
         borderRadius: BorderRadius.circular(10),
       ),
       child: Text(parts.join('  |  '), style: theme.textTheme.bodySmall),
+    );
+  }
+}
+
+class ChatSummaryStats {
+  const ChatSummaryStats({
+    required this.totalElapsed,
+    required this.promptTokens,
+    required this.completionTokens,
+    required this.totalTokens,
+    required this.responsesCount,
+  });
+
+  final Duration totalElapsed;
+  final int promptTokens;
+  final int completionTokens;
+  final int totalTokens;
+  final int responsesCount;
+
+  bool get hasData {
+    return responsesCount > 0 ||
+        totalElapsed.inMilliseconds > 0 ||
+        promptTokens > 0 ||
+        completionTokens > 0 ||
+        totalTokens > 0;
+  }
+
+  factory ChatSummaryStats.fromLogs(List<ChatLogRecord> logs) {
+    var totalElapsedMs = 0;
+    var promptTokens = 0;
+    var completionTokens = 0;
+    var totalTokens = 0;
+    var responsesCount = 0;
+
+    for (final log in logs) {
+      final stats = log.stats;
+      if (stats == null) {
+        continue;
+      }
+
+      totalElapsedMs += stats.elapsed.inMilliseconds;
+      promptTokens += stats.promptTokens ?? 0;
+      completionTokens += stats.completionTokens ?? 0;
+      totalTokens += stats.totalTokens ?? 0;
+      responsesCount++;
+    }
+
+    return ChatSummaryStats(
+      totalElapsed: Duration(milliseconds: totalElapsedMs),
+      promptTokens: promptTokens,
+      completionTokens: completionTokens,
+      totalTokens: totalTokens,
+      responsesCount: responsesCount,
+    );
+  }
+}
+
+class ChatSummaryStatsCard extends StatelessWidget {
+  const ChatSummaryStatsCard({super.key, required this.stats});
+
+  final ChatSummaryStats stats;
+
+  String _formatDuration(Duration duration) {
+    final milliseconds = duration.inMilliseconds;
+    if (milliseconds < 1000) {
+      return '$milliseconds мс';
+    }
+
+    return '${(milliseconds / 1000).toStringAsFixed(2)} с';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final parts = <String>[
+      'Ответов: ${stats.responsesCount}',
+      'Общее время: ${_formatDuration(stats.totalElapsed)}',
+      'Prompt: ${stats.promptTokens}',
+      'Completion: ${stats.completionTokens}',
+      'Всего токенов: ${stats.totalTokens}',
+    ];
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.secondaryContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Text(parts.join('  |  '), style: theme.textTheme.bodyMedium),
     );
   }
 }

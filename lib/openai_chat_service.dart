@@ -7,24 +7,33 @@ class ChatRequestSettings {
     required this.temperature,
     required this.maxTokens,
     required this.systemPrompt,
+    required this.enforceContextWindowLimit,
+    this.contextWindowLimit,
   });
 
   final String model;
   final double temperature;
   final int maxTokens;
   final String systemPrompt;
+  final bool enforceContextWindowLimit;
+  final int? contextWindowLimit;
 
   ChatRequestSettings copyWith({
     String? model,
     double? temperature,
     int? maxTokens,
     String? systemPrompt,
+    bool? enforceContextWindowLimit,
+    int? contextWindowLimit,
   }) {
     return ChatRequestSettings(
       model: model ?? this.model,
       temperature: temperature ?? this.temperature,
       maxTokens: maxTokens ?? this.maxTokens,
       systemPrompt: systemPrompt ?? this.systemPrompt,
+      enforceContextWindowLimit:
+          enforceContextWindowLimit ?? this.enforceContextWindowLimit,
+      contextWindowLimit: contextWindowLimit ?? this.contextWindowLimit,
     );
   }
 
@@ -34,6 +43,8 @@ class ChatRequestSettings {
       'temperature': temperature,
       'maxTokens': maxTokens,
       'systemPrompt': systemPrompt,
+      'enforceContextWindowLimit': enforceContextWindowLimit,
+      'contextWindowLimit': contextWindowLimit,
     };
   }
 
@@ -43,6 +54,9 @@ class ChatRequestSettings {
       temperature: (json['temperature'] as num).toDouble(),
       maxTokens: json['maxTokens'] as int,
       systemPrompt: json['systemPrompt'] as String? ?? '',
+      enforceContextWindowLimit:
+          json['enforceContextWindowLimit'] as bool? ?? false,
+      contextWindowLimit: json['contextWindowLimit'] as int?,
     );
   }
 }
@@ -124,6 +138,17 @@ class OpenAiChatService {
     'gpt-5.4-mini',
     'gpt-5.4-nano',
   };
+  static const modelContextWindows = <String, int>{
+    'gpt-5.5': 1000000,
+    'gpt-5.4-mini': 400000,
+    'gpt-5.4-nano': 400000,
+    'gpt-4.1-mini': 1000000,
+    'gpt-4.1': 1000000,
+    'gpt-4o-mini': 128000,
+    'gpt-4o': 128000,
+    'gpt-5.1': 1000000,
+    'gpt-5': 1000000,
+  };
 
   final HttpClient _httpClient;
   Future<ChatResponse> sendPrompt(
@@ -145,9 +170,16 @@ class OpenAiChatService {
 
     request.headers.contentType = ContentType.json;
     request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_apiKey');
+    final effectivePrompt = settings.enforceContextWindowLimit
+        ? _truncatePromptAndHistoryToFit(
+            history: history,
+            prompt: prompt,
+            settings: settings,
+          )
+        : _PromptWithHistory(prompt: prompt, history: history);
     final transcript = _buildTranscript(
-      history: history,
-      prompt: prompt,
+      history: effectivePrompt.history,
+      prompt: effectivePrompt.prompt,
       systemPrompt: settings.systemPrompt,
     );
     final requestBody = <String, Object>{
@@ -209,6 +241,7 @@ class OpenAiChatService {
           : _defaultTemperature,
       maxTokens: 1000,
       systemPrompt: '',
+      enforceContextWindowLimit: false,
     );
   }
 
@@ -218,6 +251,97 @@ class OpenAiChatService {
 
   static double normalizedTemperatureForModel(String model, double value) {
     return supportsCustomTemperature(model) ? value : _defaultTemperature;
+  }
+
+  static int contextWindowForModel(String model) {
+    return modelContextWindows[model] ?? 128000;
+  }
+
+  static _PromptWithHistory _truncatePromptAndHistoryToFit({
+    required List<ChatCompletionMessage> history,
+    required String prompt,
+    required ChatRequestSettings settings,
+  }) {
+    final effectiveContextLimit = settings.contextWindowLimit == null
+        ? contextWindowForModel(settings.model)
+        : settings.contextWindowLimit!.clamp(
+            1,
+            contextWindowForModel(settings.model),
+          );
+    final availableInputTokens = (effectiveContextLimit - settings.maxTokens)
+        .clamp(1, effectiveContextLimit);
+
+    final trimmedPrompt = _trimLatestPromptToFit(
+      prompt: prompt,
+      systemPrompt: settings.systemPrompt,
+      availableInputTokens: availableInputTokens,
+    );
+
+    final selectedHistory = <ChatCompletionMessage>[];
+    for (final message in history.reversed) {
+      final candidate = [message, ...selectedHistory];
+      final transcript = _buildTranscript(
+        history: candidate,
+        prompt: trimmedPrompt,
+        systemPrompt: settings.systemPrompt,
+      );
+      if (_estimateTokens(transcript) > availableInputTokens) {
+        continue;
+      }
+      selectedHistory.insert(0, message);
+    }
+
+    return _PromptWithHistory(prompt: trimmedPrompt, history: selectedHistory);
+  }
+
+  static String _trimLatestPromptToFit({
+    required String prompt,
+    required String systemPrompt,
+    required int availableInputTokens,
+  }) {
+    final cleanPrompt = prompt.trim();
+    final baseTranscript = _buildTranscript(
+      history: const [],
+      prompt: cleanPrompt,
+      systemPrompt: systemPrompt,
+    );
+    if (_estimateTokens(baseTranscript) <= availableInputTokens) {
+      return cleanPrompt;
+    }
+
+    const marker = '[...начало сообщения обрезано по лимиту контекста...]\n';
+    var low = 0;
+    var high = cleanPrompt.length;
+    var best = cleanPrompt;
+
+    while (low <= high) {
+      final mid = (low + high) ~/ 2;
+      final suffix = cleanPrompt.substring(cleanPrompt.length - mid);
+      final candidatePrompt = '$marker$suffix';
+      final candidateTranscript = _buildTranscript(
+        history: const [],
+        prompt: candidatePrompt,
+        systemPrompt: systemPrompt,
+      );
+
+      if (_estimateTokens(candidateTranscript) <= availableInputTokens) {
+        best = candidatePrompt;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+
+    return best;
+  }
+
+  static int _estimateTokens(String text) {
+    if (text.trim().isEmpty) {
+      return 0;
+    }
+
+    final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return (normalized.runes.length / 4).ceil();
   }
 
   static String _buildTranscript({
@@ -263,4 +387,11 @@ class OpenAiChatService {
 
     return buffer.toString().trim();
   }
+}
+
+class _PromptWithHistory {
+  const _PromptWithHistory({required this.prompt, required this.history});
+
+  final String prompt;
+  final List<ChatCompletionMessage> history;
 }

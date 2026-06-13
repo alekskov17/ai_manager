@@ -31,6 +31,7 @@ void main() {
     expect(find.text('Новый чат'), findsOneWidget);
     expect(find.text('Введите промт'), findsOneWidget);
     expect(find.text('Отправить'), findsOneWidget);
+    expect(find.textContaining('Model:'), findsOneWidget);
     expect(find.byIcon(Icons.delete_sweep_outlined), findsOneWidget);
     expect(find.byIcon(Icons.history_outlined), findsOneWidget);
     expect(find.byIcon(Icons.settings_outlined), findsOneWidget);
