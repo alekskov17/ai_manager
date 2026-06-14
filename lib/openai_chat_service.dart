@@ -1,6 +1,34 @@
 import 'dart:convert';
 import 'dart:io';
 
+class DialogContextStrategy {
+  static const fullHistory = 'full_history';
+  static const slidingWindow = 'sliding_window';
+  static const stickyFacts = 'sticky_facts';
+  static const branching = 'branching';
+
+  static const values = <String>[
+    fullHistory,
+    slidingWindow,
+    stickyFacts,
+    branching,
+  ];
+
+  static String label(String value) {
+    switch (value) {
+      case slidingWindow:
+        return 'Sliding Window';
+      case stickyFacts:
+        return 'Sticky Facts / Key-Value Memory';
+      case branching:
+        return 'Branching';
+      case fullHistory:
+      default:
+        return 'Полная история';
+    }
+  }
+}
+
 class ChatRequestSettings {
   const ChatRequestSettings({
     required this.model,
@@ -8,6 +36,8 @@ class ChatRequestSettings {
     required this.maxTokens,
     required this.systemPrompt,
     required this.enforceContextWindowLimit,
+    required this.contextStrategy,
+    required this.recentMessagesLimit,
     required this.enableContextCompression,
     required this.uncompressedMessagesCount,
     this.contextWindowLimit,
@@ -18,6 +48,8 @@ class ChatRequestSettings {
   final int maxTokens;
   final String systemPrompt;
   final bool enforceContextWindowLimit;
+  final String contextStrategy;
+  final int recentMessagesLimit;
   final bool enableContextCompression;
   final int uncompressedMessagesCount;
   final int? contextWindowLimit;
@@ -28,6 +60,8 @@ class ChatRequestSettings {
     int? maxTokens,
     String? systemPrompt,
     bool? enforceContextWindowLimit,
+    String? contextStrategy,
+    int? recentMessagesLimit,
     bool? enableContextCompression,
     int? uncompressedMessagesCount,
     int? contextWindowLimit,
@@ -39,6 +73,8 @@ class ChatRequestSettings {
       systemPrompt: systemPrompt ?? this.systemPrompt,
       enforceContextWindowLimit:
           enforceContextWindowLimit ?? this.enforceContextWindowLimit,
+      contextStrategy: contextStrategy ?? this.contextStrategy,
+      recentMessagesLimit: recentMessagesLimit ?? this.recentMessagesLimit,
       enableContextCompression:
           enableContextCompression ?? this.enableContextCompression,
       uncompressedMessagesCount:
@@ -54,6 +90,8 @@ class ChatRequestSettings {
       'maxTokens': maxTokens,
       'systemPrompt': systemPrompt,
       'enforceContextWindowLimit': enforceContextWindowLimit,
+      'contextStrategy': contextStrategy,
+      'recentMessagesLimit': recentMessagesLimit,
       'enableContextCompression': enableContextCompression,
       'uncompressedMessagesCount': uncompressedMessagesCount,
       'contextWindowLimit': contextWindowLimit,
@@ -68,6 +106,10 @@ class ChatRequestSettings {
       systemPrompt: json['systemPrompt'] as String? ?? '',
       enforceContextWindowLimit:
           json['enforceContextWindowLimit'] as bool? ?? false,
+      contextStrategy:
+          json['contextStrategy'] as String? ??
+          DialogContextStrategy.fullHistory,
+      recentMessagesLimit: json['recentMessagesLimit'] as int? ?? 12,
       enableContextCompression:
           json['enableContextCompression'] as bool? ?? false,
       uncompressedMessagesCount: json['uncompressedMessagesCount'] as int? ?? 4,
@@ -183,6 +225,7 @@ class OpenAiChatService {
     required ChatRequestSettings settings,
     List<ChatCompletionMessage> history = const [],
     String compressedSummary = '',
+    Map<String, String> facts = const {},
   }) async {
     if (_apiKey.isEmpty) {
       throw Exception(
@@ -197,6 +240,7 @@ class OpenAiChatService {
             prompt: prompt,
             settings: settings,
             compressedSummary: compressedSummary,
+            facts: facts,
           )
         : _PromptWithHistory(
             prompt: prompt,
@@ -208,6 +252,7 @@ class OpenAiChatService {
       prompt: effectivePrompt.prompt,
       systemPrompt: settings.systemPrompt,
       compressedSummary: effectivePrompt.compressedSummary,
+      facts: facts,
     );
     return _sendTranscript(
       transcript: transcript,
@@ -258,6 +303,57 @@ class OpenAiChatService {
     );
   }
 
+  Future<Map<String, String>> updateFacts({
+    required ChatRequestSettings settings,
+    required Map<String, String> currentFacts,
+    required String userMessage,
+  }) async {
+    if (_apiKey.isEmpty) {
+      throw Exception(
+        'Не найден OPENAI_API_KEY. Добавьте его в .vscode/launch.json через --dart-define.',
+      );
+    }
+
+    final stopwatch = Stopwatch()..start();
+    final currentFactsJson = const JsonEncoder.withIndent(
+      '  ',
+    ).convert(currentFacts);
+    final transcript = [
+      'Обнови память диалога в формате JSON object (ключ-значение).',
+      'Сохраняй только важные устойчивые факты: цель, ограничения, предпочтения, решения, договоренности, важные данные.',
+      'Если факт устарел, обнови его. Если неважен, не добавляй.',
+      'Верни только JSON object без пояснений и markdown.',
+      '',
+      'Текущие facts:',
+      currentFactsJson,
+      '',
+      'Новое сообщение пользователя:',
+      userMessage.trim(),
+    ].join('\n');
+
+    final response = await _sendTranscript(
+      transcript: transcript,
+      settings: settings.copyWith(enableContextCompression: false),
+      stopwatch: stopwatch,
+    );
+
+    final decoded = jsonDecode(_extractJsonObject(response.text));
+    if (decoded is! Map<String, dynamic>) {
+      throw Exception('Не удалось распознать facts в формате JSON object.');
+    }
+
+    final facts = <String, String>{};
+    decoded.forEach((key, value) {
+      final normalizedKey = key.trim();
+      final normalizedValue = value?.toString().trim() ?? '';
+      if (normalizedKey.isEmpty || normalizedValue.isEmpty) {
+        return;
+      }
+      facts[normalizedKey] = normalizedValue;
+    });
+    return facts;
+  }
+
   static ChatRequestSettings defaultSettings() {
     return ChatRequestSettings(
       model: supportedModels.contains(_model) ? _model : supportedModels.first,
@@ -267,6 +363,8 @@ class OpenAiChatService {
       maxTokens: 1000,
       systemPrompt: '',
       enforceContextWindowLimit: false,
+      contextStrategy: DialogContextStrategy.fullHistory,
+      recentMessagesLimit: 12,
       enableContextCompression: false,
       uncompressedMessagesCount: 4,
     );
@@ -289,6 +387,7 @@ class OpenAiChatService {
     required String prompt,
     required ChatRequestSettings settings,
     required String compressedSummary,
+    required Map<String, String> facts,
   }) {
     final effectiveContextLimit = settings.contextWindowLimit == null
         ? contextWindowForModel(settings.model)
@@ -303,6 +402,7 @@ class OpenAiChatService {
       prompt: prompt,
       systemPrompt: settings.systemPrompt,
       compressedSummary: compressedSummary,
+      facts: facts,
       availableInputTokens: availableInputTokens,
     );
 
@@ -314,6 +414,7 @@ class OpenAiChatService {
         prompt: trimmedPrompt,
         systemPrompt: settings.systemPrompt,
         compressedSummary: compressedSummary,
+        facts: facts,
       );
       if (_estimateTokens(transcript) > availableInputTokens) {
         continue;
@@ -332,6 +433,7 @@ class OpenAiChatService {
     required String prompt,
     required String systemPrompt,
     required String compressedSummary,
+    required Map<String, String> facts,
     required int availableInputTokens,
   }) {
     final cleanPrompt = prompt.trim();
@@ -340,6 +442,7 @@ class OpenAiChatService {
       prompt: cleanPrompt,
       systemPrompt: systemPrompt,
       compressedSummary: compressedSummary,
+      facts: facts,
     );
     if (_estimateTokens(baseTranscript) <= availableInputTokens) {
       return cleanPrompt;
@@ -359,6 +462,7 @@ class OpenAiChatService {
         prompt: candidatePrompt,
         systemPrompt: systemPrompt,
         compressedSummary: compressedSummary,
+        facts: facts,
       );
 
       if (_estimateTokens(candidateTranscript) <= availableInputTokens) {
@@ -386,6 +490,7 @@ class OpenAiChatService {
     required String prompt,
     required String systemPrompt,
     String compressedSummary = '',
+    Map<String, String> facts = const {},
     bool includeLatestPrompt = true,
   }) {
     final buffer = StringBuffer();
@@ -399,6 +504,14 @@ class OpenAiChatService {
         )
         ..writeln(trimmedSystemPrompt)
         ..writeln();
+    }
+
+    if (facts.isNotEmpty) {
+      buffer.writeln('Важные facts из диалога:');
+      for (final entry in facts.entries) {
+        buffer.writeln('${entry.key}: ${entry.value}');
+      }
+      buffer.writeln();
     }
 
     if (trimmedSummary.isNotEmpty) {
@@ -435,6 +548,20 @@ class OpenAiChatService {
     }
 
     return buffer.toString().trim();
+  }
+
+  static String _extractJsonObject(String text) {
+    final trimmed = text.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      return trimmed;
+    }
+
+    final start = trimmed.indexOf('{');
+    final end = trimmed.lastIndexOf('}');
+    if (start == -1 || end == -1 || end <= start) {
+      throw Exception('Модель не вернула JSON object.');
+    }
+    return trimmed.substring(start, end + 1);
   }
 
   Future<ChatResponse> _sendTranscript({

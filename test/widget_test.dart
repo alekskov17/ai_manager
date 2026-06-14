@@ -23,6 +23,11 @@ void main() {
   testWidgets('Prompt screen renders input and send button', (
     WidgetTester tester,
   ) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
     await tester.pumpWidget(MyApp(chatStore: _FakeChatStore()));
     await tester.pump();
 
@@ -31,6 +36,8 @@ void main() {
     expect(find.text('Новый чат'), findsOneWidget);
     expect(find.text('Введите промт'), findsOneWidget);
     expect(find.text('Отправить'), findsOneWidget);
+    expect(find.text('Задания'), findsOneWidget);
+    expect(find.text('Добавить задание'), findsOneWidget);
     expect(find.textContaining('Model:'), findsOneWidget);
     expect(find.byIcon(Icons.delete_sweep_outlined), findsOneWidget);
     expect(find.byIcon(Icons.history_outlined), findsOneWidget);
