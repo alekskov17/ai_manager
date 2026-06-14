@@ -49,6 +49,7 @@ class _PromptScreenState extends State<PromptScreen> {
   int _nextChatNumber = 1;
   bool _isInitializing = true;
   bool _isSending = false;
+  bool _isCompressingContext = false;
 
   ChatSession? get _selectedChat {
     if (_selectedChatId == null) {
@@ -131,6 +132,7 @@ class _PromptScreenState extends State<PromptScreen> {
       id: id,
       title: 'Новый чат $number',
       settings: OpenAiChatService.defaultSettings(),
+      summary: '',
       messages: const [],
       logs: const [],
       nextMessageId: 1,
@@ -155,10 +157,11 @@ class _PromptScreenState extends State<PromptScreen> {
     await _persistChats();
   }
 
-  void _selectChat(String chatId) {
+  Future<void> _selectChat(String chatId) async {
     setState(() {
       _selectedChatId = chatId;
     });
+    await _persistChats();
   }
 
   Future<void> _updateSelectedChat(ChatSession updatedChat) async {
@@ -232,12 +235,150 @@ class _PromptScreenState extends State<PromptScreen> {
   }
 
   List<ChatCompletionMessage> _buildHistory(ChatSession chat) {
-    return chat.messages
+    final messages = _messagesForRequest(chat);
+    return messages
         .map(
           (message) =>
               ChatCompletionMessage(role: message.role, content: message.text),
         )
         .toList();
+  }
+
+  List<ChatMessageRecord> _messagesForRequest(ChatSession chat) {
+    if (!chat.settings.enableContextCompression ||
+        chat.summary.trim().isEmpty) {
+      return chat.messages;
+    }
+
+    final keepCount = chat.settings.uncompressedMessagesCount.clamp(
+      0,
+      chat.messages.length,
+    );
+    if (keepCount == 0) {
+      return const [];
+    }
+
+    return chat.messages.sublist(chat.messages.length - keepCount);
+  }
+
+  List<ChatMessageRecord> _messagesForCompression(ChatSession chat) {
+    final keepCount = chat.settings.uncompressedMessagesCount.clamp(
+      0,
+      chat.messages.length,
+    );
+    final compressCount = chat.messages.length - keepCount;
+    if (compressCount <= 0) {
+      return const [];
+    }
+
+    return chat.messages.sublist(0, compressCount);
+  }
+
+  Future<void> _compressCurrentChatContext() async {
+    final chat = _selectedChat;
+    if (chat == null || _isSending || _isCompressingContext) {
+      return;
+    }
+
+    final messagesToCompress = _messagesForCompression(chat);
+    if (messagesToCompress.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Недостаточно сообщений для сжатия текущего контекста'),
+        ),
+      );
+      return;
+    }
+
+    final history = messagesToCompress
+        .map(
+          (message) =>
+              ChatCompletionMessage(role: message.role, content: message.text),
+        )
+        .toList();
+
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _isCompressingContext = true;
+    });
+
+    try {
+      final result = await _chatService.compressContext(
+        settings: chat.settings,
+        messagesToCompress: history,
+      );
+      if (!mounted) {
+        return;
+      }
+
+      final currentChat = _selectedChat;
+      if (currentChat == null || currentChat.id != chat.id) {
+        return;
+      }
+
+      final log = ChatLogRecord(
+        id: currentChat.nextLogId,
+        createdAt: DateTime.now(),
+        prompt:
+            'Сжатие контекста: ${result.compressedMessagesCount} сообщений. Без сжатия оставлено последних ${currentChat.settings.uncompressedMessagesCount} сообщений.',
+        settings: currentChat.settings,
+        response: result.summary,
+        stats: result.stats,
+      );
+
+      await _updateSelectedChat(
+        currentChat.copyWith(
+          summary: result.summary,
+          logs: [log, ...currentChat.logs],
+          nextLogId: currentChat.nextLogId + 1,
+        ),
+      );
+
+      if (!mounted) {
+        return;
+      }
+
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Контекст успешно сжат')));
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+
+      final currentChat = _selectedChat;
+      if (currentChat != null && currentChat.id == chat.id) {
+        final log = ChatLogRecord(
+          id: currentChat.nextLogId,
+          createdAt: DateTime.now(),
+          prompt: 'Сжатие контекста',
+          settings: currentChat.settings,
+          response: 'Ошибка: $error',
+          error: error.toString(),
+        );
+
+        await _updateSelectedChat(
+          currentChat.copyWith(
+            logs: [log, ...currentChat.logs],
+            nextLogId: currentChat.nextLogId + 1,
+          ),
+        );
+      }
+
+      if (!mounted) {
+        return;
+      }
+
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Ошибка сжатия: $error')));
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isCompressingContext = false;
+        });
+      }
+    }
   }
 
   Future<void> _sendPrompt() async {
@@ -249,6 +390,9 @@ class _PromptScreenState extends State<PromptScreen> {
 
     final requestSettings = chat.settings;
     final history = _buildHistory(chat);
+    final compressedSummary = requestSettings.enableContextCompression
+        ? chat.summary.trim()
+        : '';
     final userMessage = ChatMessageRecord(
       id: chat.nextMessageId,
       role: 'user',
@@ -281,6 +425,7 @@ class _PromptScreenState extends State<PromptScreen> {
         prompt,
         settings: requestSettings,
         history: history,
+        compressedSummary: compressedSummary,
       );
       if (!mounted) {
         return;
@@ -418,6 +563,7 @@ class _PromptScreenState extends State<PromptScreen> {
 
     await _updateSelectedChat(
       chat.copyWith(
+        summary: '',
         messages: const [],
         logs: const [],
         nextMessageId: 1,
@@ -501,9 +647,20 @@ class _PromptScreenState extends State<PromptScreen> {
               style: theme.textTheme.bodySmall,
             ),
           ],
+          if (chat.settings.enableContextCompression) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Сжатие контекста: включено, без сжатия последних ${chat.settings.uncompressedMessagesCount} сообщений',
+              style: theme.textTheme.bodySmall,
+            ),
+          ],
           if (chatStats.hasData) ...[
             const SizedBox(height: 8),
             ChatSummaryStatsCard(stats: chatStats),
+          ],
+          if (chat.summary.trim().isNotEmpty) ...[
+            const SizedBox(height: 12),
+            ContextSummaryCard(summary: chat.summary),
           ],
           const SizedBox(height: 12),
           Expanded(
@@ -558,6 +715,29 @@ class _PromptScreenState extends State<PromptScreen> {
             ),
           ],
           const SizedBox(height: 16),
+          if (chat.settings.enableContextCompression) ...[
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: _isSending || _isCompressingContext
+                    ? null
+                    : _compressCurrentChatContext,
+                icon: _isCompressingContext
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.compress_outlined),
+                label: Text(
+                  _isCompressingContext
+                      ? 'Сжимаем контекст...'
+                      : 'Сжать контекст',
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           TextField(
             controller: _promptController,
             minLines: 3,
@@ -573,7 +753,9 @@ class _PromptScreenState extends State<PromptScreen> {
           Align(
             alignment: Alignment.centerRight,
             child: ElevatedButton.icon(
-              onPressed: _isSending ? null : _sendPrompt,
+              onPressed: _isSending || _isCompressingContext
+                  ? null
+                  : _sendPrompt,
               icon: const Icon(Icons.send),
               label: Text(_isSending ? 'Отправляется...' : 'Отправить'),
             ),
@@ -638,8 +820,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late String _model;
   late double _temperature;
   late bool _enforceContextWindowLimit;
+  late bool _enableContextCompression;
   late final TextEditingController _maxTokensController;
   late final TextEditingController _contextWindowLimitController;
+  late final TextEditingController _uncompressedMessagesCountController;
   late final TextEditingController _systemPromptController;
 
   @override
@@ -649,11 +833,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _temperature = widget.initialSettings.temperature;
     _enforceContextWindowLimit =
         widget.initialSettings.enforceContextWindowLimit;
+    _enableContextCompression = widget.initialSettings.enableContextCompression;
     _maxTokensController = TextEditingController(
       text: widget.initialSettings.maxTokens.toString(),
     );
     _contextWindowLimitController = TextEditingController(
       text: widget.initialSettings.contextWindowLimit?.toString() ?? '',
+    );
+    _uncompressedMessagesCountController = TextEditingController(
+      text: widget.initialSettings.uncompressedMessagesCount.toString(),
     );
     _systemPromptController = TextEditingController(
       text: widget.initialSettings.systemPrompt,
@@ -664,6 +852,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void dispose() {
     _maxTokensController.dispose();
     _contextWindowLimitController.dispose();
+    _uncompressedMessagesCountController.dispose();
     _systemPromptController.dispose();
     super.dispose();
   }
@@ -674,6 +863,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final contextWindowLimit = rawContextLimit.isEmpty
         ? null
         : int.tryParse(rawContextLimit);
+    final rawUncompressedMessages = _uncompressedMessagesCountController.text
+        .trim();
+    final uncompressedMessagesCount = rawUncompressedMessages.isEmpty
+        ? null
+        : int.tryParse(rawUncompressedMessages);
     if (maxTokens == null || maxTokens <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Введите корректное ограничение токенов')),
@@ -684,6 +878,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Введите корректный лимит окна контекста'),
+        ),
+      );
+      return;
+    }
+    if (_enableContextCompression &&
+        (uncompressedMessagesCount == null || uncompressedMessagesCount < 0)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Введите корректное число последних несжатых сообщений',
+          ),
         ),
       );
       return;
@@ -699,6 +904,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         maxTokens: maxTokens,
         systemPrompt: _systemPromptController.text.trim(),
         enforceContextWindowLimit: _enforceContextWindowLimit,
+        enableContextCompression: _enableContextCompression,
+        uncompressedMessagesCount: uncompressedMessagesCount ?? 4,
         contextWindowLimit: contextWindowLimit,
       ),
     );
@@ -712,133 +919,156 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     return Scaffold(
       appBar: AppBar(title: const Text('Настройки чата')),
-      body: Padding(
+      body: ListView(
         padding: const EdgeInsets.all(24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            DropdownButtonFormField<String>(
-              initialValue: _model,
-              decoration: const InputDecoration(
-                labelText: 'Модель',
-                border: OutlineInputBorder(),
-              ),
-              items: OpenAiChatService.supportedModels
-                  .map(
-                    (model) => DropdownMenuItem<String>(
-                      value: model,
-                      child: Text(model),
-                    ),
-                  )
-                  .toList(),
-              onChanged: (value) {
-                if (value == null) {
-                  return;
-                }
-                setState(() {
-                  _model = value;
-                  _temperature =
-                      OpenAiChatService.normalizedTemperatureForModel(
-                        value,
-                        _temperature,
-                      );
-                });
-              },
+        children: [
+          DropdownButtonFormField<String>(
+            initialValue: _model,
+            decoration: const InputDecoration(
+              labelText: 'Модель',
+              border: OutlineInputBorder(),
             ),
-            const SizedBox(height: 16),
-            Text('Temperature', style: theme.textTheme.titleMedium),
+            items: OpenAiChatService.supportedModels
+                .map(
+                  (model) => DropdownMenuItem<String>(
+                    value: model,
+                    child: Text(model),
+                  ),
+                )
+                .toList(),
+            onChanged: (value) {
+              if (value == null) {
+                return;
+              }
+              setState(() {
+                _model = value;
+                _temperature = OpenAiChatService.normalizedTemperatureForModel(
+                  value,
+                  _temperature,
+                );
+              });
+            },
+          ),
+          const SizedBox(height: 16),
+          Text('Temperature', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Text(
+            _temperature.toStringAsFixed(1),
+            style: theme.textTheme.bodyMedium,
+          ),
+          Slider(
+            value: _temperature,
+            min: 0,
+            max: 2,
+            divisions: 20,
+            label: _temperature.toStringAsFixed(1),
+            onChanged: supportsCustomTemperature
+                ? (value) {
+                    setState(() {
+                      _temperature = value;
+                    });
+                  }
+                : null,
+          ),
+          if (!supportsCustomTemperature) ...[
             const SizedBox(height: 8),
             Text(
-              _temperature.toStringAsFixed(1),
+              'Для выбранной модели поддерживается только temperature = 1.',
               style: theme.textTheme.bodyMedium,
             ),
-            Slider(
-              value: _temperature,
-              min: 0,
-              max: 2,
-              divisions: 20,
-              label: _temperature.toStringAsFixed(1),
-              onChanged: supportsCustomTemperature
-                  ? (value) {
-                      setState(() {
-                        _temperature = value;
-                      });
-                    }
-                  : null,
+          ],
+          const SizedBox(height: 16),
+          TextField(
+            controller: _maxTokensController,
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            decoration: const InputDecoration(
+              labelText: 'Ограничение токенов',
+              hintText: 'Например, 1000',
+              border: OutlineInputBorder(),
             ),
-            if (!supportsCustomTemperature) ...[
-              const SizedBox(height: 8),
-              Text(
-                'Для выбранной модели поддерживается только temperature = 1.',
-                style: theme.textTheme.bodyMedium,
-              ),
-            ],
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _systemPromptController,
+            minLines: 4,
+            maxLines: 8,
+            decoration: const InputDecoration(
+              labelText: 'Системный промт',
+              hintText: 'Введите правила для ответов этого чата',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 16),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: _enforceContextWindowLimit,
+            title: const Text('Принудительно ограничивать окно контекста'),
+            subtitle: Text(
+              'Если включено, приложение отправляет в модель только ту часть истории, которая помещается в окно контекста. Лимит модели: ${OpenAiChatService.contextWindowForModel(_model)} токенов.',
+            ),
+            onChanged: (value) {
+              setState(() {
+                _enforceContextWindowLimit = value;
+              });
+            },
+          ),
+          const SizedBox(height: 16),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: _enableContextCompression,
+            title: const Text('Включить сжатие контекста'),
+            subtitle: const Text(
+              'После ручного сжатия приложение будет отправлять итоговый summary и последние сообщения без сжатия.',
+            ),
+            onChanged: (value) {
+              setState(() {
+                _enableContextCompression = value;
+              });
+            },
+          ),
+          if (_enableContextCompression) ...[
             const SizedBox(height: 16),
             TextField(
-              controller: _maxTokensController,
+              controller: _uncompressedMessagesCountController,
               keyboardType: TextInputType.number,
               inputFormatters: [FilteringTextInputFormatter.digitsOnly],
               decoration: const InputDecoration(
-                labelText: 'Ограничение токенов',
-                hintText: 'Например, 1000',
+                labelText: 'Сколько последних сообщений не сжимать',
+                hintText: 'Например, 4',
                 border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: _systemPromptController,
-              minLines: 4,
-              maxLines: 8,
-              decoration: const InputDecoration(
-                labelText: 'Системный промт',
-                hintText: 'Введите правила для ответов этого чата',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 16),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _enforceContextWindowLimit,
-              title: const Text('Принудительно ограничивать окно контекста'),
-              subtitle: Text(
-                'Если включено, приложение отправляет в модель только ту часть истории, которая помещается в окно контекста. Лимит модели: ${OpenAiChatService.contextWindowForModel(_model)} токенов.',
-              ),
-              onChanged: (value) {
-                setState(() {
-                  _enforceContextWindowLimit = value;
-                });
-              },
-            ),
-            if (_enforceContextWindowLimit) ...[
-              const SizedBox(height: 16),
-              TextField(
-                controller: _contextWindowLimitController,
-                keyboardType: TextInputType.number,
-                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                decoration: InputDecoration(
-                  labelText: 'Лимит окна контекста',
-                  hintText:
-                      'Пусто = лимит модели (${OpenAiChatService.contextWindowForModel(_model)})',
-                  border: const OutlineInputBorder(),
-                ),
-              ),
-            ],
-            const SizedBox(height: 16),
-            Text(
-              'Эти настройки будут использоваться только для текущего чата.',
-              style: theme.textTheme.bodyMedium,
-            ),
-            const Spacer(),
-            Align(
-              alignment: Alignment.centerRight,
-              child: FilledButton.icon(
-                onPressed: _saveSettings,
-                icon: const Icon(Icons.save_outlined),
-                label: const Text('Сохранить'),
               ),
             ),
           ],
-        ),
+          if (_enforceContextWindowLimit) ...[
+            const SizedBox(height: 16),
+            TextField(
+              controller: _contextWindowLimitController,
+              keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              decoration: InputDecoration(
+                labelText: 'Лимит окна контекста',
+                hintText:
+                    'Пусто = лимит модели (${OpenAiChatService.contextWindowForModel(_model)})',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+          ],
+          const SizedBox(height: 16),
+          Text(
+            'Эти настройки будут использоваться только для текущего чата.',
+            style: theme.textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 24),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.icon(
+              onPressed: _saveSettings,
+              icon: const Icon(Icons.save_outlined),
+              label: const Text('Сохранить'),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -935,7 +1165,7 @@ class LogEntryCard extends StatelessWidget {
           LogSection(
             title: 'Параметры',
             content:
-                'Model: ${log.settings.model}\nTemperature: ${log.settings.temperature.toStringAsFixed(1)}\nMax tokens: ${log.settings.maxTokens}\nSystem prompt: ${log.settings.systemPrompt.trim().isEmpty ? 'не задан' : 'задан'}\nForce context limit: ${log.settings.enforceContextWindowLimit ? 'on' : 'off'}\nContext window limit: ${log.settings.contextWindowLimit ?? OpenAiChatService.contextWindowForModel(log.settings.model)}',
+                'Model: ${log.settings.model}\nTemperature: ${log.settings.temperature.toStringAsFixed(1)}\nMax tokens: ${log.settings.maxTokens}\nSystem prompt: ${log.settings.systemPrompt.trim().isEmpty ? 'не задан' : 'задан'}\nForce context limit: ${log.settings.enforceContextWindowLimit ? 'on' : 'off'}\nContext window limit: ${log.settings.contextWindowLimit ?? OpenAiChatService.contextWindowForModel(log.settings.model)}\nContext compression: ${log.settings.enableContextCompression ? 'on' : 'off'}\nUncompressed last messages: ${log.settings.uncompressedMessagesCount}',
           ),
           const SizedBox(height: 12),
           LogSection(
@@ -1011,6 +1241,77 @@ class LogSection extends StatelessWidget {
           child: SelectableText(content, style: theme.textTheme.bodyMedium),
         ),
       ],
+    );
+  }
+}
+
+class ContextSummaryCard extends StatefulWidget {
+  const ContextSummaryCard({super.key, required this.summary});
+
+  final String summary;
+
+  @override
+  State<ContextSummaryCard> createState() => _ContextSummaryCardState();
+}
+
+class _ContextSummaryCardState extends State<ContextSummaryCard> {
+  late final ScrollController _scrollController;
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController = ScrollController();
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final markdownStyleSheet = MarkdownStyleSheet.fromTheme(theme).copyWith(
+      code: theme.textTheme.bodyMedium?.copyWith(
+        fontFamily: 'monospace',
+        backgroundColor: theme.colorScheme.surfaceContainerHighest,
+      ),
+      codeblockDecoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+      ),
+    );
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: theme.colorScheme.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('Сжатый контекст', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 220),
+            child: Scrollbar(
+              controller: _scrollController,
+              thumbVisibility: true,
+              child: SingleChildScrollView(
+                controller: _scrollController,
+                child: MarkdownBody(
+                  data: widget.summary,
+                  selectable: true,
+                  styleSheet: markdownStyleSheet,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

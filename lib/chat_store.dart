@@ -10,6 +10,7 @@ class ChatSession {
     required this.id,
     required this.title,
     required this.settings,
+    required this.summary,
     required this.messages,
     required this.logs,
     required this.nextMessageId,
@@ -19,6 +20,7 @@ class ChatSession {
   final String id;
   final String title;
   final ChatRequestSettings settings;
+  final String summary;
   final List<ChatMessageRecord> messages;
   final List<ChatLogRecord> logs;
   final int nextMessageId;
@@ -28,6 +30,7 @@ class ChatSession {
     String? id,
     String? title,
     ChatRequestSettings? settings,
+    String? summary,
     List<ChatMessageRecord>? messages,
     List<ChatLogRecord>? logs,
     int? nextMessageId,
@@ -37,6 +40,7 @@ class ChatSession {
       id: id ?? this.id,
       title: title ?? this.title,
       settings: settings ?? this.settings,
+      summary: summary ?? this.summary,
       messages: messages ?? this.messages,
       logs: logs ?? this.logs,
       nextMessageId: nextMessageId ?? this.nextMessageId,
@@ -49,6 +53,7 @@ class ChatSession {
       'id': id,
       'title': title,
       'settings': settings.toJson(),
+      'summary': summary,
       'messages': messages.map((message) => message.toJson()).toList(),
       'logs': logs.map((log) => log.toJson()).toList(),
       'nextMessageId': nextMessageId,
@@ -63,6 +68,7 @@ class ChatSession {
       settings: ChatRequestSettings.fromJson(
         json['settings'] as Map<String, dynamic>,
       ),
+      summary: json['summary'] as String? ?? '',
       messages:
           ((json['messages'] as List<dynamic>? ?? const [])
                   .cast<Map<String, dynamic>>())

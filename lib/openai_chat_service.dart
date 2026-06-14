@@ -8,6 +8,8 @@ class ChatRequestSettings {
     required this.maxTokens,
     required this.systemPrompt,
     required this.enforceContextWindowLimit,
+    required this.enableContextCompression,
+    required this.uncompressedMessagesCount,
     this.contextWindowLimit,
   });
 
@@ -16,6 +18,8 @@ class ChatRequestSettings {
   final int maxTokens;
   final String systemPrompt;
   final bool enforceContextWindowLimit;
+  final bool enableContextCompression;
+  final int uncompressedMessagesCount;
   final int? contextWindowLimit;
 
   ChatRequestSettings copyWith({
@@ -24,6 +28,8 @@ class ChatRequestSettings {
     int? maxTokens,
     String? systemPrompt,
     bool? enforceContextWindowLimit,
+    bool? enableContextCompression,
+    int? uncompressedMessagesCount,
     int? contextWindowLimit,
   }) {
     return ChatRequestSettings(
@@ -33,6 +39,10 @@ class ChatRequestSettings {
       systemPrompt: systemPrompt ?? this.systemPrompt,
       enforceContextWindowLimit:
           enforceContextWindowLimit ?? this.enforceContextWindowLimit,
+      enableContextCompression:
+          enableContextCompression ?? this.enableContextCompression,
+      uncompressedMessagesCount:
+          uncompressedMessagesCount ?? this.uncompressedMessagesCount,
       contextWindowLimit: contextWindowLimit ?? this.contextWindowLimit,
     );
   }
@@ -44,6 +54,8 @@ class ChatRequestSettings {
       'maxTokens': maxTokens,
       'systemPrompt': systemPrompt,
       'enforceContextWindowLimit': enforceContextWindowLimit,
+      'enableContextCompression': enableContextCompression,
+      'uncompressedMessagesCount': uncompressedMessagesCount,
       'contextWindowLimit': contextWindowLimit,
     };
   }
@@ -56,6 +68,9 @@ class ChatRequestSettings {
       systemPrompt: json['systemPrompt'] as String? ?? '',
       enforceContextWindowLimit:
           json['enforceContextWindowLimit'] as bool? ?? false,
+      enableContextCompression:
+          json['enableContextCompression'] as bool? ?? false,
+      uncompressedMessagesCount: json['uncompressedMessagesCount'] as int? ?? 4,
       contextWindowLimit: json['contextWindowLimit'] as int?,
     );
   }
@@ -111,6 +126,18 @@ class ChatResponse {
   final ChatResponseStats stats;
 }
 
+class ContextCompressionResult {
+  const ContextCompressionResult({
+    required this.summary,
+    required this.stats,
+    required this.compressedMessagesCount,
+  });
+
+  final String summary;
+  final ChatResponseStats stats;
+  final int compressedMessagesCount;
+}
+
 class OpenAiChatService {
   OpenAiChatService({HttpClient? httpClient})
     : _httpClient = httpClient ?? HttpClient();
@@ -155,6 +182,7 @@ class OpenAiChatService {
     String prompt, {
     required ChatRequestSettings settings,
     List<ChatCompletionMessage> history = const [],
+    String compressedSummary = '',
   }) async {
     if (_apiKey.isEmpty) {
       throw Exception(
@@ -163,25 +191,264 @@ class OpenAiChatService {
     }
 
     final stopwatch = Stopwatch()..start();
+    final effectivePrompt = settings.enforceContextWindowLimit
+        ? _truncatePromptAndHistoryToFit(
+            history: history,
+            prompt: prompt,
+            settings: settings,
+            compressedSummary: compressedSummary,
+          )
+        : _PromptWithHistory(
+            prompt: prompt,
+            history: history,
+            compressedSummary: compressedSummary,
+          );
+    final transcript = _buildTranscript(
+      history: effectivePrompt.history,
+      prompt: effectivePrompt.prompt,
+      systemPrompt: settings.systemPrompt,
+      compressedSummary: effectivePrompt.compressedSummary,
+    );
+    return _sendTranscript(
+      transcript: transcript,
+      settings: settings,
+      stopwatch: stopwatch,
+    );
+  }
 
+  Future<ContextCompressionResult> compressContext({
+    required ChatRequestSettings settings,
+    required List<ChatCompletionMessage> messagesToCompress,
+  }) async {
+    if (_apiKey.isEmpty) {
+      throw Exception(
+        'Не найден OPENAI_API_KEY. Добавьте его в .vscode/launch.json через --dart-define.',
+      );
+    }
+
+    if (messagesToCompress.isEmpty) {
+      throw Exception('Нет сообщений для сжатия.');
+    }
+
+    final stopwatch = Stopwatch()..start();
+    final sourceTranscript = _buildTranscript(
+      history: messagesToCompress,
+      prompt: '',
+      systemPrompt: '',
+      includeLatestPrompt: false,
+    );
+    final transcript = [
+      'Сделай один итоговый markdown-summary по истории диалога ниже.',
+      'Сохрани: факты, договоренности, требования, ограничения, принятые решения, важные данные, открытые вопросы и следующий полезный контекст для продолжения.',
+      'Не добавляй вымышленные детали.',
+      'Пиши кратко, структурно и так, чтобы этот summary можно было потом отправлять модели вместо полной истории.',
+      '',
+      sourceTranscript,
+    ].join('\n');
+    final response = await _sendTranscript(
+      transcript: transcript,
+      settings: settings,
+      stopwatch: stopwatch,
+    );
+
+    return ContextCompressionResult(
+      summary: response.text,
+      stats: response.stats,
+      compressedMessagesCount: messagesToCompress.length,
+    );
+  }
+
+  static ChatRequestSettings defaultSettings() {
+    return ChatRequestSettings(
+      model: supportedModels.contains(_model) ? _model : supportedModels.first,
+      temperature: supportsCustomTemperature(_model)
+          ? 0.7
+          : _defaultTemperature,
+      maxTokens: 1000,
+      systemPrompt: '',
+      enforceContextWindowLimit: false,
+      enableContextCompression: false,
+      uncompressedMessagesCount: 4,
+    );
+  }
+
+  static bool supportsCustomTemperature(String model) {
+    return !fixedTemperatureModels.contains(model);
+  }
+
+  static double normalizedTemperatureForModel(String model, double value) {
+    return supportsCustomTemperature(model) ? value : _defaultTemperature;
+  }
+
+  static int contextWindowForModel(String model) {
+    return modelContextWindows[model] ?? 128000;
+  }
+
+  static _PromptWithHistory _truncatePromptAndHistoryToFit({
+    required List<ChatCompletionMessage> history,
+    required String prompt,
+    required ChatRequestSettings settings,
+    required String compressedSummary,
+  }) {
+    final effectiveContextLimit = settings.contextWindowLimit == null
+        ? contextWindowForModel(settings.model)
+        : settings.contextWindowLimit!.clamp(
+            1,
+            contextWindowForModel(settings.model),
+          );
+    final availableInputTokens = (effectiveContextLimit - settings.maxTokens)
+        .clamp(1, effectiveContextLimit);
+
+    final trimmedPrompt = _trimLatestPromptToFit(
+      prompt: prompt,
+      systemPrompt: settings.systemPrompt,
+      compressedSummary: compressedSummary,
+      availableInputTokens: availableInputTokens,
+    );
+
+    final selectedHistory = <ChatCompletionMessage>[];
+    for (final message in history.reversed) {
+      final candidate = [message, ...selectedHistory];
+      final transcript = _buildTranscript(
+        history: candidate,
+        prompt: trimmedPrompt,
+        systemPrompt: settings.systemPrompt,
+        compressedSummary: compressedSummary,
+      );
+      if (_estimateTokens(transcript) > availableInputTokens) {
+        continue;
+      }
+      selectedHistory.insert(0, message);
+    }
+
+    return _PromptWithHistory(
+      prompt: trimmedPrompt,
+      history: selectedHistory,
+      compressedSummary: compressedSummary,
+    );
+  }
+
+  static String _trimLatestPromptToFit({
+    required String prompt,
+    required String systemPrompt,
+    required String compressedSummary,
+    required int availableInputTokens,
+  }) {
+    final cleanPrompt = prompt.trim();
+    final baseTranscript = _buildTranscript(
+      history: const [],
+      prompt: cleanPrompt,
+      systemPrompt: systemPrompt,
+      compressedSummary: compressedSummary,
+    );
+    if (_estimateTokens(baseTranscript) <= availableInputTokens) {
+      return cleanPrompt;
+    }
+
+    const marker = '[...начало сообщения обрезано по лимиту контекста...]\n';
+    var low = 0;
+    var high = cleanPrompt.length;
+    var best = cleanPrompt;
+
+    while (low <= high) {
+      final mid = (low + high) ~/ 2;
+      final suffix = cleanPrompt.substring(cleanPrompt.length - mid);
+      final candidatePrompt = '$marker$suffix';
+      final candidateTranscript = _buildTranscript(
+        history: const [],
+        prompt: candidatePrompt,
+        systemPrompt: systemPrompt,
+        compressedSummary: compressedSummary,
+      );
+
+      if (_estimateTokens(candidateTranscript) <= availableInputTokens) {
+        best = candidatePrompt;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+
+    return best;
+  }
+
+  static int _estimateTokens(String text) {
+    if (text.trim().isEmpty) {
+      return 0;
+    }
+
+    final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return (normalized.runes.length / 4).ceil();
+  }
+
+  static String _buildTranscript({
+    required List<ChatCompletionMessage> history,
+    required String prompt,
+    required String systemPrompt,
+    String compressedSummary = '',
+    bool includeLatestPrompt = true,
+  }) {
+    final buffer = StringBuffer();
+    final trimmedSystemPrompt = systemPrompt.trim();
+    final trimmedSummary = compressedSummary.trim();
+
+    if (trimmedSystemPrompt.isNotEmpty) {
+      buffer
+        ..writeln(
+          'Это основной промт правила которого нужно учитывать всегда при формирование ответа:',
+        )
+        ..writeln(trimmedSystemPrompt)
+        ..writeln();
+    }
+
+    if (trimmedSummary.isNotEmpty) {
+      buffer
+        ..writeln('Сжатый контекст предыдущих сообщений:')
+        ..writeln(trimmedSummary)
+        ..writeln();
+    }
+
+    for (final message in history) {
+      if (message.role == 'user') {
+        buffer
+          ..writeln('Запрос')
+          ..writeln('пользователь написал')
+          ..writeln(message.content.trim())
+          ..writeln();
+        continue;
+      }
+
+      if (message.role == 'assistant') {
+        buffer
+          ..writeln('Ответ')
+          ..writeln('Чат ответил')
+          ..writeln(message.content.trim())
+          ..writeln();
+      }
+    }
+
+    if (includeLatestPrompt) {
+      buffer
+        ..writeln('Запрос')
+        ..writeln('пользователь написал')
+        ..writeln(prompt.trim());
+    }
+
+    return buffer.toString().trim();
+  }
+
+  Future<ChatResponse> _sendTranscript({
+    required String transcript,
+    required ChatRequestSettings settings,
+    required Stopwatch stopwatch,
+  }) async {
     final request = await _httpClient.postUrl(
       Uri.parse('https://api.openai.com/v1/chat/completions'),
     );
 
     request.headers.contentType = ContentType.json;
     request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_apiKey');
-    final effectivePrompt = settings.enforceContextWindowLimit
-        ? _truncatePromptAndHistoryToFit(
-            history: history,
-            prompt: prompt,
-            settings: settings,
-          )
-        : _PromptWithHistory(prompt: prompt, history: history);
-    final transcript = _buildTranscript(
-      history: effectivePrompt.history,
-      prompt: effectivePrompt.prompt,
-      systemPrompt: settings.systemPrompt,
-    );
+
     final requestBody = <String, Object>{
       'model': settings.model,
       'max_completion_tokens': settings.maxTokens.clamp(
@@ -232,166 +499,16 @@ class OpenAiChatService {
 
     return ChatResponse(text: content.trim(), stats: stats);
   }
-
-  static ChatRequestSettings defaultSettings() {
-    return ChatRequestSettings(
-      model: supportedModels.contains(_model) ? _model : supportedModels.first,
-      temperature: supportsCustomTemperature(_model)
-          ? 0.7
-          : _defaultTemperature,
-      maxTokens: 1000,
-      systemPrompt: '',
-      enforceContextWindowLimit: false,
-    );
-  }
-
-  static bool supportsCustomTemperature(String model) {
-    return !fixedTemperatureModels.contains(model);
-  }
-
-  static double normalizedTemperatureForModel(String model, double value) {
-    return supportsCustomTemperature(model) ? value : _defaultTemperature;
-  }
-
-  static int contextWindowForModel(String model) {
-    return modelContextWindows[model] ?? 128000;
-  }
-
-  static _PromptWithHistory _truncatePromptAndHistoryToFit({
-    required List<ChatCompletionMessage> history,
-    required String prompt,
-    required ChatRequestSettings settings,
-  }) {
-    final effectiveContextLimit = settings.contextWindowLimit == null
-        ? contextWindowForModel(settings.model)
-        : settings.contextWindowLimit!.clamp(
-            1,
-            contextWindowForModel(settings.model),
-          );
-    final availableInputTokens = (effectiveContextLimit - settings.maxTokens)
-        .clamp(1, effectiveContextLimit);
-
-    final trimmedPrompt = _trimLatestPromptToFit(
-      prompt: prompt,
-      systemPrompt: settings.systemPrompt,
-      availableInputTokens: availableInputTokens,
-    );
-
-    final selectedHistory = <ChatCompletionMessage>[];
-    for (final message in history.reversed) {
-      final candidate = [message, ...selectedHistory];
-      final transcript = _buildTranscript(
-        history: candidate,
-        prompt: trimmedPrompt,
-        systemPrompt: settings.systemPrompt,
-      );
-      if (_estimateTokens(transcript) > availableInputTokens) {
-        continue;
-      }
-      selectedHistory.insert(0, message);
-    }
-
-    return _PromptWithHistory(prompt: trimmedPrompt, history: selectedHistory);
-  }
-
-  static String _trimLatestPromptToFit({
-    required String prompt,
-    required String systemPrompt,
-    required int availableInputTokens,
-  }) {
-    final cleanPrompt = prompt.trim();
-    final baseTranscript = _buildTranscript(
-      history: const [],
-      prompt: cleanPrompt,
-      systemPrompt: systemPrompt,
-    );
-    if (_estimateTokens(baseTranscript) <= availableInputTokens) {
-      return cleanPrompt;
-    }
-
-    const marker = '[...начало сообщения обрезано по лимиту контекста...]\n';
-    var low = 0;
-    var high = cleanPrompt.length;
-    var best = cleanPrompt;
-
-    while (low <= high) {
-      final mid = (low + high) ~/ 2;
-      final suffix = cleanPrompt.substring(cleanPrompt.length - mid);
-      final candidatePrompt = '$marker$suffix';
-      final candidateTranscript = _buildTranscript(
-        history: const [],
-        prompt: candidatePrompt,
-        systemPrompt: systemPrompt,
-      );
-
-      if (_estimateTokens(candidateTranscript) <= availableInputTokens) {
-        best = candidatePrompt;
-        low = mid + 1;
-      } else {
-        high = mid - 1;
-      }
-    }
-
-    return best;
-  }
-
-  static int _estimateTokens(String text) {
-    if (text.trim().isEmpty) {
-      return 0;
-    }
-
-    final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
-    return (normalized.runes.length / 4).ceil();
-  }
-
-  static String _buildTranscript({
-    required List<ChatCompletionMessage> history,
-    required String prompt,
-    required String systemPrompt,
-  }) {
-    final buffer = StringBuffer();
-    final trimmedSystemPrompt = systemPrompt.trim();
-
-    if (trimmedSystemPrompt.isNotEmpty) {
-      buffer
-        ..writeln(
-          'Это основной промт правила которого нужно учитывать всегда при формирование ответа:',
-        )
-        ..writeln(trimmedSystemPrompt)
-        ..writeln();
-    }
-
-    for (final message in history) {
-      if (message.role == 'user') {
-        buffer
-          ..writeln('Запрос')
-          ..writeln('пользователь написал')
-          ..writeln(message.content.trim())
-          ..writeln();
-        continue;
-      }
-
-      if (message.role == 'assistant') {
-        buffer
-          ..writeln('Ответ')
-          ..writeln('Чат ответил')
-          ..writeln(message.content.trim())
-          ..writeln();
-      }
-    }
-
-    buffer
-      ..writeln('Запрос')
-      ..writeln('пользователь написал')
-      ..writeln(prompt.trim());
-
-    return buffer.toString().trim();
-  }
 }
 
 class _PromptWithHistory {
-  const _PromptWithHistory({required this.prompt, required this.history});
+  const _PromptWithHistory({
+    required this.prompt,
+    required this.history,
+    required this.compressedSummary,
+  });
 
   final String prompt;
   final List<ChatCompletionMessage> history;
+  final String compressedSummary;
 }
